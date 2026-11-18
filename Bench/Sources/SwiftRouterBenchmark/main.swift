@@ -1,4 +1,5 @@
 import Foundation
+import BenchCore
 
 public struct RouterMatch {
     public let tool: String
@@ -80,7 +81,7 @@ struct SwiftRouterBenchmark {
             csvLines.append("\(i + 1),swift_deterministic_router,\(String(format: "%.5f", val)),\(String(format: "%.5f", p50)),\(String(format: "%.5f", p95)),\(String(format: "%.5f", p99))")
         }
 
-        let outDir = URL(fileURLWithPath: "/Users/rossonerian/Projects/Pearl/Bench/results")
+        let outDir = PearlRepo.root.appendingPathComponent("Bench/results")
         try? FileManager.default.createDirectory(at: outDir, withIntermediateDirectories: true)
         let outURL = outDir.appendingPathComponent("swift_router_bench.csv")
         try? csvLines.joined(separator: "\n").write(to: outURL, atomically: true, encoding: .utf8)

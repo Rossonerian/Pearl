@@ -53,7 +53,7 @@ The server communicates via newline-delimited JSON-RPC 2.0 messages over `stdin`
     },
     "serverInfo": {
       "name": "Pearl",
-      "version": "2.0.0"
+      "version": "3.3.0"
     }
   }
 }
@@ -98,9 +98,9 @@ The server communicates via newline-delimited JSON-RPC 2.0 messages over `stdin`
 | `battery` | T0 | Get battery percentage and charging state via IOKit | none | No |
 | `frontmost_app` | T0 | Get active frontmost application name and bundle ID | none | No |
 | `open_app` | T1 | Open or focus an application by name via `NSWorkspace` | `app` (string, required) | Yes |
-| `close_app` | T1 | Terminate running application by name | `app` (string, required) | No |
 | `screenshot` | T1 | Capture screen to `Pictures/Pearl` | none | Yes |
 | `reminder` | T1 | Create or list reminders (Apple Reminders + fallback store) | `action` ("create" \| "list"), `title` (string) | Yes |
+| `undo` | T1 | Reverse the most recent reversible action from the undo journal | none | No |
 | `git_status` | T0 | Check status and branch of git repositories | `path` (string, optional) | No |
 
 ---

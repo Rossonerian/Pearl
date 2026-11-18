@@ -226,8 +226,8 @@ func printUsage() {
     print("""
     Pearl CLI (v\(PearlConfig.currentVersion))
     Usage:
-      pearl ask <query> [--confirm|-y]          Send natural-language command or query to Pearl
-      pearl "<command>" [--confirm|-y]          Shorthand for `pearl ask "<command>"`
+      pearl ask <query>                         Send natural-language command or query to Pearl
+      pearl "<command>"                         Shorthand for `pearl ask "<command>"`
       pearl tools list [--json]                 List live registered tools, tiers, and surface exposure
       pearl tools inspect <name> [--json]       Inspect schema, arguments, TCC, tier, and registration
       pearl tools doctor [--json]               Audit CentralToolCatalog, ToolRegistry, MCP, and daemon sync
@@ -259,8 +259,8 @@ func printUsage() {
       pearl --version | -v                      Show Pearl CLI version
 
     Flags:
-      --confirm, -y   Pre-approve T3+ or confirmation-gated actions in non-interactive shells.
-                      Without --confirm, interactive terminals prompt: "Confirm execution? [y/N]: "
+      --confirm, -y   Pre-approve tasks delete (in-process). Ignored by `ask`: confirmations for
+                      running Pearl happen in the HUD; offline, interactive terminals prompt "Confirm execution? [y/N]: "
     """)
 }
 
@@ -712,63 +712,38 @@ private final class SendableExitCodeBox: @unchecked Sendable {
     }
 }
 
-func executeUtteranceCommand(utterance: String, initialConfirmed: Bool) -> Int32 {
+/// Warns when `--confirm`/`-y` is passed to `ask`. The flag is never honored: approvals happen in the
+/// Pearl HUD (daemon running) or at the interactive terminal prompt (offline fallback).
+func warnIfAskConfirmIgnored(_ hasFlag: Bool) {
+    guard hasFlag else { return }
+    FileHandle.standardError.write(Data("Note: confirmations happen in the Pearl HUD; --confirm is ignored for ask.\n".utf8))
+}
+
+func executeUtteranceCommand(utterance: String) -> Int32 {
     let trimmed = utterance.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !trimmed.isEmpty else {
-        print("Usage: pearl ask <command> [--confirm]")
+        print("Usage: pearl ask <command>")
         return 1
     }
     
-    func makeIPCArgs(confirmed: Bool, confirmationArgsJSON: String? = nil) -> [String: String] {
-        var payload: [String: String] = [
-            "query": trimmed,
-            "origin": RequestOrigin.cli.rawValue
-        ]
-        if confirmed {
-            payload["userConfirmed"] = "true"
-            payload["confirm"] = "true"
-        }
-        if let argsJSON = confirmationArgsJSON, !argsJSON.isEmpty {
-            payload["freshConfirmationArgsJSON"] = argsJSON
-            payload["confirmationArgumentsJSON"] = argsJSON
-        }
-        return payload
-    }
-    
+    // The socket payload never carries approval state. The daemon always re-evaluates policy and
+    // presents any confirmation in the HUD, where only the human at the machine can approve.
     let initialResult = sendIPC(
         command: "execute",
-        args: makeIPCArgs(confirmed: initialConfirmed),
+        args: [
+            "query": trimmed,
+            "origin": RequestOrigin.cli.rawValue
+        ],
         quietOnOffline: true
     )
     
     if let resp = initialResult.response {
-        if requiresInteractiveConfirmation(for: resp) && !initialConfirmed {
+        if requiresInteractiveConfirmation(for: resp) {
             if !resp.message.isEmpty {
                 print(resp.message)
             }
-            if isatty(STDIN_FILENO) != 0 {
-                if promptTerminalConfirmation() {
-                    let retry = sendIPC(
-                        command: "execute",
-                        args: makeIPCArgs(
-                            confirmed: true,
-                            confirmationArgsJSON: resp.data?["confirmationArgumentsJSON"]
-                        ),
-                        quietOnOffline: false
-                    )
-                    if let confirmResp = retry.response {
-                        print(confirmResp.message)
-                        return confirmResp.success ? 0 : 1
-                    }
-                    return 1
-                } else {
-                    print("Action cancelled.")
-                    return 1
-                }
-            } else {
-                print("Pass --confirm to approve this action.")
-                return 1
-            }
+            print("Confirm this action in the Pearl HUD.")
+            return 1
         }
         
         print(resp.message)
@@ -784,10 +759,10 @@ func executeUtteranceCommand(utterance: String, initialConfirmed: Bool) -> Int32
             request: AssistantRequest(
                 utterance: trimmed,
                 origin: .cli,
-                userConfirmed: initialConfirmed
+                userConfirmed: false
             )
         )
-        if firstResponse.requiresConfirmation && !initialConfirmed {
+        if firstResponse.requiresConfirmation {
             if !firstResponse.responseText.isEmpty {
                 print(firstResponse.responseText)
             }
@@ -808,7 +783,7 @@ func executeUtteranceCommand(utterance: String, initialConfirmed: Bool) -> Int32
                     exitCodeBox.set(1)
                 }
             } else {
-                print("Pass --confirm to approve this action.")
+                print("Approval needs an interactive terminal; nothing was executed.")
                 exitCodeBox.set(1)
             }
         } else {
@@ -1018,9 +993,8 @@ case "tasks", "task":
                     sema.signal()
                     return
                 }
-                let confirm = hasConfirmFlag || args.contains("--confirm") || args.contains("-y")
-                let filtered = args.dropFirst(2).filter { $0 != "--confirm" && $0 != "-y" }
-                let target = filtered.joined(separator: " ")
+                let confirm = hasConfirmFlag
+                let target = args.dropFirst(2).joined(separator: " ")
                 let tool = DeleteTaskTool()
                 let res = try await PolicyEngine.shared.execute(
                     tool: tool,
@@ -1463,12 +1437,14 @@ case "quit":
     }
 case "ask":
     guard args.count > 1 else {
-        print("Usage: pearl ask <command> [--confirm|-y]")
+        print("Usage: pearl ask <command>")
         exit(1)
     }
+    warnIfAskConfirmIgnored(hasConfirmFlag)
     let askQuery = args.dropFirst().joined(separator: " ")
-    exit(executeUtteranceCommand(utterance: askQuery, initialConfirmed: hasConfirmFlag))
+    exit(executeUtteranceCommand(utterance: askQuery))
 default:
+    warnIfAskConfirmIgnored(hasConfirmFlag)
     let fullQuery = args.joined(separator: " ")
-    exit(executeUtteranceCommand(utterance: fullQuery, initialConfirmed: hasConfirmFlag))
+    exit(executeUtteranceCommand(utterance: fullQuery))
 }

@@ -27,6 +27,22 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
     }
     private var pendingAutoLeave: PendingAutoLeave?
     
+    /// One push-to-talk listening turn (SpeechRecognizerFactory engine plus endpointing).
+    private let voice = VoiceTurnSession()
+    private enum TurnState { case idle, listening, thinking, responding }
+    private var turnState: TurnState = .idle
+    /// Bumped whenever a response is superseded (new query, barge-in, cancel); stale callbacks are dropped.
+    private var responseGeneration = 0
+    /// Streamed-response bookkeeping for the current turn (main queue only).
+    private var streamShownText = ""
+    private var streamSpokenText = ""
+    private var streamSpeaking = false
+    private var streamLatestText: String?
+    private var streamLastUIPush: TimeInterval = 0
+    private var streamFlushWork: DispatchWorkItem?
+    private var lastAutomationRequestAt: Date?
+    private static let automationRequestCooldown: TimeInterval = 30
+    
     // MARK: - Structured IPC JSON Payloads for `tools`
     
     private struct ToolSummaryPayload: Codable {
@@ -91,15 +107,38 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         
         // 1. Initialize pre-created floating HUD pill
         hudPanel = HUDPanel()
-        hudPanel.onTextInputOpened = {
-            LiveSpeechRecognizer.shared.stopListening()
-            SpeechSynthesizerService.shared.stopPlayback()
+        hudPanel.onTextInputOpened = { [weak self] in
+            self?.stopVoiceActivity()
             AudioPipelineService.shared.enterStandby()
         }
         hudPanel.hudView.onSubmitTextQuery = { [weak self] text in
             self?.submitHUDTextQuery(text)
         }
-        
+        // macOS Services ("Ask Pearl", "Summarize with Pearl") from Info.plist NSServices.
+        PearlServicesProvider.install(
+            askPearl: { [weak self] prefill in
+                guard let self else { return }
+                self.hudPanel.hudView.commandTextField.stringValue = prefill
+                self.hudPanel.setTextInputExpanded(true)
+                if let editor = self.hudPanel.hudView.commandTextField.currentEditor() {
+                    editor.selectedRange = NSRange(location: (prefill as NSString).length, length: 0)
+                }
+            },
+            summarize: { [weak self] utterance in
+                self?.submitHUDTextQuery(utterance)
+            }
+        )
+        // Settings → Appearance → "Preview HUD" flashes the capsule so position/size can be checked.
+        NotificationCenter.default.addObserver(forName: .pearlPreviewHUD, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                // Never replace a pending confirmation banner with a preview pill.
+                guard !self.hudPanel.hasPendingConfirmation else { return }
+                self.hudPanel.showPill(text: "Pearl standing by", thinking: false)
+                self.hudPanel.scheduleAutoLeave(after: 3.0, dismissOnAppSwitch: false)
+            }
+        }
+
         // 2. Setup Menu Bar Status Item
         statusController = StatusItemController()
         statusController.onToggleHUD = { [weak self] in
@@ -115,7 +154,14 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             NSApplication.shared.terminate(nil)
         }
         statusController.setup()
-        
+
+        // First run: auto-open onboarding until it has been completed once.
+        if !UserDefaults.standard.bool(forKey: "pearl.onboardingCompleted") {
+            DispatchQueue.main.async { [weak self] in
+                self?.openOnboarding()
+            }
+        }
+
         // 3. Register Global Carbon Hotkey (Ctrl+Opt+Space)
         CarbonHotkeyManager.shared.onHotKeyTriggered = { [weak self] in
             DispatchQueue.main.async {
@@ -123,7 +169,12 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
         CarbonHotkeyManager.shared.registerDefaultHotkey()
-        
+
+        // Push-to-talk capture failures surface on the HUD instead of being swallowed.
+        PushToTalkController.shared.onCaptureFailed = { [weak self] _ in
+            self?.hudPanel.showPill(text: "Microphone unavailable", thinking: false)
+        }
+
         // 4. Register Native Typed Tools, Revalidate Folder Bookmarks & Bind Memory Provider
         registerNativeTools()
         AssistantPipeline.shared.memoryProvider = PearlMemoryProvider.shared
@@ -136,24 +187,29 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
         
-        // 6. Setup Live Voice Pipeline & 60 Hz Metering
-        let speech = LiveSpeechRecognizer.shared
-        speech.onAudioLevelUpdated = { [weak self] level in
-            self?.hudPanel.hudView.updateAudioLevel(CGFloat(level))
+        // 6. Voice pipeline: turn session (factory engine + endpointing), TTS callbacks, stored voice preferences
+        VoicePreferences.applyToRuntime()
+        voice.onLevel = { [weak self] level in
+            self?.hudPanel.setVoiceLevel(Double(level))
         }
-        speech.onPartialTranscript = { [weak self] text in
-            self?.hudPanel.hudView.setStatusText(text)
+        voice.onFinal = { [weak self] transcript in
+            self?.handleVoiceFinal(transcript)
         }
-        speech.onFinalTranscript = { [weak self] transcript in
-            self?.handleVoiceUtterance(transcript)
+        voice.onError = { [weak self] error in
+            NSLog("[Pearl] Speech recognizer notice: %@", error.localizedDescription)
+            // Keep whatever was heard; an empty turn returns to standby.
+            self?.voice.complete()
         }
-        speech.onError = { error in
-            NSLog("[Pearl] Live speech recognizer notice: %@", error.localizedDescription)
+
+        SpeechSynthesizerService.shared.onSpeakingLevel = { [weak self] level in
+            self?.hudPanel.setVoiceLevel(Double(level))
         }
-        
         SpeechSynthesizerService.shared.onPlaybackFinished = { [weak self] in
             DispatchQueue.main.async {
                 guard let self = self else { return }
+                // Playback stopped by a new turn (barge-in, typed query) must not touch that turn's HUD.
+                guard self.turnState == .idle else { return }
+                self.hudPanel.setVoicePhase(.idle)
                 if let pending = self.pendingAutoLeave {
                     self.pendingAutoLeave = nil
                     if pending.seconds > 0 {
@@ -215,13 +271,14 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         _ = KillSwitch.shared.onTrigger { [weak self] _ in
             DispatchQueue.main.async {
-                LiveSpeechRecognizer.shared.stopListening()
-                SpeechSynthesizerService.shared.stopPlayback()
+                self?.stopVoiceActivity()
                 AudioPipelineService.shared.enterStandby()
                 self?.hudPanel?.showPill(text: "Aborted", thinking: false, tierBadge: "kill switch", isLocal: true)
                 self?.hudPanel?.scheduleAutoLeave(after: 2.0, dismissOnAppSwitch: true)
             }
         }
+        
+        AssistantPipeline.shared.prewarm()
         
         NSLog("[Pearl] v%@ initialized successfully. Resident memory footprint ready.", PearlConfig.currentVersion)
     }
@@ -269,21 +326,44 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
     }
     
     private func toggleHUD() {
+        // Hotkey while Pearl is speaking or answering: barge in, stop speech and listen again.
+        if SpeechSynthesizerService.shared.speaking || turnState == .responding {
+            stopVoiceActivity()
+            beginListening()
+            return
+        }
         if hudPanel.isPillVisible {
-            LiveSpeechRecognizer.shared.stopListening()
-            SpeechSynthesizerService.shared.stopPlayback()
+            stopVoiceActivity()
             AudioPipelineService.shared.enterStandby()
             hudPanel.hidePill()
         } else {
-            hudPanel.showPill(text: "Listening...", thinking: false)
-            hudPanel.hudView.updateAudioLevel(0.05)
-            do {
-                try LiveSpeechRecognizer.shared.startListening()
-            } catch {
-                NSLog("[Pearl] Failed to start live speech: %@", error.localizedDescription)
-                hudPanel.showPill(text: "Microphone unavailable", thinking: false)
-            }
+            beginListening()
         }
+    }
+    
+    private func beginListening() {
+        AssistantPipeline.shared.prewarm()
+        turnState = .listening
+        hudPanel.showPill(text: "Listening...", thinking: false)
+        hudPanel.setVoicePhase(.listening)
+        hudPanel.setVoiceLevel(0.05)
+        VoiceCues.playStart()
+        do {
+            try voice.start()
+        } catch {
+            NSLog("[Pearl] Failed to start live speech: %@", error.localizedDescription)
+            turnState = .idle
+            hudPanel.showPill(text: "Microphone unavailable", thinking: false)
+        }
+    }
+    
+    /// Stops listening and speech output and supersedes any response still streaming.
+    private func stopVoiceActivity() {
+        responseGeneration += 1
+        voice.cancel()
+        SpeechSynthesizerService.shared.stopPlayback()
+        pendingAutoLeave = nil
+        turnState = .idle
     }
     
     // MARK: - Unified Voice & HUD Text Command Execution
@@ -292,8 +372,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         
-        LiveSpeechRecognizer.shared.stopListening()
-        SpeechSynthesizerService.shared.stopPlayback()
+        stopVoiceActivity()
         AudioPipelineService.shared.enterStandby()
         
         executeUtteranceOnHUD(
@@ -302,6 +381,21 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             userConfirmed: confirmed,
             freshConfirmationArgs: nil
         )
+    }
+    
+    /// The turn session decided the user finished speaking.
+    private func handleVoiceFinal(_ transcript: String) {
+        guard turnState == .listening else { return }
+        let trimmed = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            turnState = .idle
+            hudPanel.showPill(text: "Pearl standing by", thinking: false)
+            hudPanel.scheduleAutoLeave(after: 3.0, dismissOnAppSwitch: true)
+            return
+        }
+        VoiceCues.playStop()
+        hudPanel.setVoicePhase(.thinking)
+        handleVoiceUtterance(trimmed)
     }
     
     private func handleVoiceUtterance(_ utterance: String) {
@@ -323,6 +417,10 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         userConfirmed: Bool = false,
         freshConfirmationArgs: [String: String]? = nil
     ) {
+        responseGeneration += 1
+        let generation = responseGeneration
+        turnState = .thinking
+        resetStreamState()
         DispatchQueue.main.async { [weak self] in
             self?.hudPanel.showPill(text: "Thinking...", thinking: true)
         }
@@ -336,18 +434,94 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                 userConfirmed: userConfirmed,
                 freshConfirmationArgs: freshConfirmationArgs
             )
-            let response = await AssistantPipeline.shared.process(request: request)
+            let speakAloud = origin == .voice
+            let response = await AssistantPipeline.shared.processStreaming(request: request) { partial in
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        AppDelegate.shared?.handleStreamPartial(partial, generation: generation, speakAloud: speakAloud)
+                    }
+                }
+            }
             
             await MainActor.run {
+                guard generation == self.responseGeneration else { return }
+                self.streamFlushWork?.cancel()
+                self.streamFlushWork = nil
+                self.streamLatestText = nil
                 self.presentResponseOnHUD(
                     utterance: utterance,
                     response: response,
                     origin: origin,
                     sessionID: sessionID,
-                    wasConfirmedRetry: userConfirmed
+                    wasConfirmedRetry: userConfirmed,
+                    streamedSpeech: self.streamSpeaking
                 )
+                // Close the speech stream after the auto-leave is armed, so playback end picks it up.
+                if self.streamSpeaking {
+                    SpeechSynthesizerService.shared.finishStreaming()
+                }
+                self.streamSpeaking = false
+                self.turnState = .idle
             }
         }
+    }
+    
+    // MARK: - Streaming response
+
+    private func resetStreamState() {
+        streamFlushWork?.cancel()
+        streamFlushWork = nil
+        streamShownText = ""
+        streamSpokenText = ""
+        streamSpeaking = false
+        streamLatestText = nil
+        streamLastUIPush = 0
+    }
+
+    /// Partial answer text (cumulative), delivered on the main queue. The HUD is throttled to about 20 Hz;
+    /// only the newly appended text is fed to speech.
+    private func handleStreamPartial(_ text: String, generation: Int, speakAloud: Bool) {
+        guard generation == responseGeneration else { return }
+        guard !text.isEmpty else { return }
+
+        if turnState != .responding {
+            turnState = .responding
+            hudPanel.setVoicePhase(.speaking)
+        }
+
+        if speakAloud && VoicePreferences.speakResponses {
+            if text.hasPrefix(streamSpokenText) {
+                let delta = String(text.dropFirst(streamSpokenText.count))
+                if !delta.isEmpty {
+                    streamSpeaking = true
+                    SpeechSynthesizerService.shared.speakStreaming(append: delta)
+                }
+            }
+            // A rewritten (non-prefix) partial is not spoken again; the baseline moves to it.
+            streamSpokenText = text
+        }
+
+        streamLatestText = text
+        let now = ProcessInfo.processInfo.systemUptime
+        let interval: TimeInterval = 0.05
+        if now - streamLastUIPush >= interval {
+            pushStreamedText(now: now)
+        } else if streamFlushWork == nil {
+            let work = DispatchWorkItem { [weak self] in
+                guard let self = self else { return }
+                self.streamFlushWork = nil
+                self.pushStreamedText(now: ProcessInfo.processInfo.systemUptime)
+            }
+            streamFlushWork = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + (interval - (now - streamLastUIPush)), execute: work)
+        }
+    }
+
+    private func pushStreamedText(now: TimeInterval) {
+        guard let text = streamLatestText, text != streamShownText else { return }
+        streamShownText = text
+        streamLastUIPush = now
+        hudPanel.showStreamingResponse(text)
     }
     
     @MainActor
@@ -356,7 +530,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         response: AssistantResponse,
         origin: RequestOrigin,
         sessionID: String = "default",
-        wasConfirmedRetry: Bool = false
+        wasConfirmedRetry: Bool = false,
+        streamedSpeech: Bool = false
     ) {
         let historyLabel = wasConfirmedRetry ? "Confirmed: \(utterance)" : utterance
         hudPanel.recordTurn(
@@ -377,6 +552,10 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             origin: origin,
             requiresConfirmation: isConfirmation
         )
+        
+        let speakAllowed = VoicePreferences.speakResponses
+        let speakRequested = (decision.mode == .speakFull || decision.mode == .speakSummaryAndHUD)
+            && !(decision.spokenText ?? "").isEmpty
         
         if isConfirmation || decision.autoLeaveSeconds == 0 {
             let toolName = response.confirmationToolName ?? (response.badge.modelID.isEmpty ? "Action" : response.badge.modelID)
@@ -404,8 +583,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
             )
             
-            if (decision.mode == .speakFull || decision.mode == .speakSummaryAndHUD),
-               let spoken = decision.spokenText, !spoken.isEmpty {
+            if streamedSpeech {
+                pendingAutoLeave = PendingAutoLeave(seconds: 0, dismissOnAppSwitch: false)
+            } else if speakAllowed, speakRequested, let spoken = decision.spokenText {
                 pendingAutoLeave = PendingAutoLeave(
                     seconds: 0,
                     dismissOnAppSwitch: false
@@ -424,8 +604,13 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                 ? max(decision.autoLeaveSeconds, 10.0)
                 : decision.autoLeaveSeconds
             
-            if (decision.mode == .speakFull || decision.mode == .speakSummaryAndHUD),
-               let spoken = decision.spokenText, !spoken.isEmpty {
+            if streamedSpeech {
+                // The answer was already spoken as it streamed; playback end runs the auto-leave.
+                pendingAutoLeave = PendingAutoLeave(
+                    seconds: effectiveLeaveSeconds,
+                    dismissOnAppSwitch: decision.dismissOnAppSwitch
+                )
+            } else if speakAllowed, speakRequested, let spoken = decision.spokenText {
                 pendingAutoLeave = PendingAutoLeave(
                     seconds: effectiveLeaveSeconds,
                     dismissOnAppSwitch: decision.dismissOnAppSwitch
@@ -524,6 +709,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             window.center()
             window.title = "Welcome to Pearl"
             let view = OnboardingView(onFinish: { [weak self] in
+                UserDefaults.standard.set(true, forKey: "pearl.onboardingCompleted")
                 self?.onboardingWindow?.close()
             })
             window.contentView = NSHostingView(rootView: view)
@@ -581,17 +767,13 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         case "ask", "execute":
             let query = req.arguments?["query"] ?? req.arguments?["utterance"] ?? ""
             let sessionID = req.arguments?["sessionID"] ?? req.arguments?["session_id"] ?? "default"
-            let userConfirmed = (
-                req.arguments?["userConfirmed"]?.lowercased() == "true" ||
-                req.arguments?["confirm"]?.lowercased() == "true"
-            )
-            var freshArgs: [String: String]? = nil
-            if let rawArgsJSON = req.arguments?["freshConfirmationArgsJSON"] ?? req.arguments?["confirmationArgumentsJSON"],
-               let jsonData = rawArgsJSON.data(using: .utf8),
-               let decoded = try? JSONDecoder().decode([String: String].self, from: jsonData) {
-                freshArgs = decoded
-            }
-            
+            // SECURITY: socket clients are untrusted local processes. They must never
+            // self-approve confirmations, so userConfirmed is always false and any
+            // client-supplied confirmation args are ignored. Human approval happens only
+            // through the HUD confirmation banner (presentResponseOnHUD -> executeUtteranceOnHUD).
+            let userConfirmed = false
+            let freshArgs: [String: String]? = nil
+
             let assistantReq = AssistantRequest(
                 utterance: query,
                 origin: .cli,
@@ -600,9 +782,11 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                 freshConfirmationArgs: freshArgs
             )
             let assistantResp = await AssistantPipeline.shared.process(request: assistantReq)
-            responseMessage = assistantResp.responseText
+            responseMessage = assistantResp.requiresConfirmation
+                ? "This action needs confirmation in the Pearl HUD."
+                : assistantResp.responseText
             isSuccess = assistantResp.success
-            
+
             responseData["requiresConfirmation"] = assistantResp.requiresConfirmation ? "true" : "false"
             responseData["needsClarification"] = assistantResp.needsClarification ? "true" : "false"
             if let toolName = assistantResp.confirmationToolName, !toolName.isEmpty {
@@ -642,73 +826,10 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             responseMessage = "Conversation history toggled"
             
         case "confirm_tool":
-            let toolName = req.arguments?["tool"] ?? "TestTool"
-            let promptText = req.arguments?["prompt"] ?? "Execute sensitive tool action?"
-            let utterance = req.arguments?["utterance"] ?? req.arguments?["query"]
-            let sessionID = req.arguments?["sessionID"] ?? req.arguments?["session_id"] ?? "default"
-            var pendingArgs: [String: String]? = nil
-            if let rawJSON = req.arguments?["arguments"] ?? req.arguments?["confirmationArgumentsJSON"],
-               let jsonData = rawJSON.data(using: .utf8),
-               let decoded = try? JSONDecoder().decode([String: String].self, from: jsonData) {
-                pendingArgs = decoded
-            }
-            let tierLabel = resolvedTierLabel(forToolNamed: toolName)
-            
-            await MainActor.run {
-                self.hudPanel.showConfirmation(
-                    toolName: toolName,
-                    prompt: promptText,
-                    tier: tierLabel,
-                    onConfirm: { [weak self] in
-                        guard let self = self else { return }
-                        if let utterance = utterance, !utterance.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                            self.executeUtteranceOnHUD(
-                                utterance,
-                                origin: .cli,
-                                sessionID: sessionID,
-                                userConfirmed: true,
-                                freshConfirmationArgs: pendingArgs
-                            )
-                        } else if let tool = CentralToolCatalog.shared.tool(named: toolName) ?? ToolRegistry.shared.tool(named: toolName) {
-                            let args = pendingArgs ?? [:]
-                            self.hudPanel.showPill(text: "Executing \(toolName)...", thinking: true)
-                            Task { [weak self] in
-                                let ctx = ToolExecutionContext(
-                                    trustState: .trusted,
-                                    userConfirmed: true,
-                                    providerIsLocal: true,
-                                    freshConfirmationArgs: args
-                                )
-                                let resultMessage: String
-                                do {
-                                    let res = try await PolicyEngine.shared.execute(tool: tool, args: args, context: ctx)
-                                    resultMessage = res.message
-                                } catch {
-                                    resultMessage = "Execution failed: \(error.localizedDescription)"
-                                }
-                                await MainActor.run {
-                                    guard let self = self else { return }
-                                    self.hudPanel.recordTurn(
-                                        userUtterance: "Confirmed \(toolName)",
-                                        assistantResponse: resultMessage,
-                                        isLocal: true
-                                    )
-                                    self.hudPanel.showPill(text: resultMessage, thinking: false)
-                                    self.hudPanel.scheduleAutoLeave(after: 4.0, dismissOnAppSwitch: true)
-                                }
-                            }
-                        } else {
-                            self.hudPanel.showPill(text: "Action confirmed", thinking: false)
-                            self.hudPanel.scheduleAutoLeave(after: 2.5, dismissOnAppSwitch: true)
-                        }
-                    },
-                    onCancel: { [weak self] in
-                        self?.hudPanel.showPill(text: "Action cancelled", thinking: false)
-                        self?.hudPanel.scheduleAutoLeave(after: 2.0, dismissOnAppSwitch: true)
-                    }
-                )
-            }
-            responseMessage = "Tool confirmation presented"
+            // SECURITY: socket clients must not define what gets approved (tool, prompt, args or utterance).
+            // Confirmation banners are created by Pearl itself from the tool record during execution.
+            isSuccess = false
+            responseMessage = "confirm_tool is not available over IPC; confirmations are created by Pearl itself"
             
         case "quit":
             responseMessage = "Pearl daemon terminating"
@@ -1017,30 +1138,43 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             responseMessage = "KillSwitch triggered: active agent execution halted."
             
         case "request_automation":
-            let targets = ["com.apple.finder", "com.apple.systemevents"]
-            var statuses: [String] = []
-            for target in targets {
-                var targetDesc = AEAddressDesc()
-                let err = target.withCString { cStr in
-                    AECreateDesc(DescType(typeApplicationBundleID), cStr, strlen(cStr), &targetDesc)
+            // Rate-limit: each call can raise a consent dialog, so socket clients may not spam them.
+            let now = Date()
+            let allowed = await MainActor.run { () -> Bool in
+                if let last = self.lastAutomationRequestAt, now.timeIntervalSince(last) < Self.automationRequestCooldown {
+                    return false
                 }
-                if err == noErr {
-                    defer { AEDisposeDesc(&targetDesc) }
-                    let status = AEDeterminePermissionToAutomateTarget(&targetDesc, DescType(typeWildCard), DescType(typeWildCard), true)
-                    if status == noErr {
-                        statuses.append("\(target): granted")
-                    } else {
-                        let appName = (target == "com.apple.finder") ? "Finder" : "System Events"
-                        var scriptErr: NSDictionary?
-                        let script = NSAppleScript(source: "tell application \"\(appName)\" to return name")
-                        _ = script?.executeAndReturnError(&scriptErr)
-                        statuses.append("\(target): prompt triggered")
-                    }
-                }
+                self.lastAutomationRequestAt = now
+                return true
             }
-            responseMessage = "Automation prompt triggered for: " + statuses.joined(separator: ", ")
-            isSuccess = true
+            if allowed {
+                // NSAppleScript blocks until the consent dialog is answered, so run the probe off the main actor.
+                let automationState = await Task.detached(priority: .userInitiated) {
+                    PermissionProbe.automation(prompt: true)
+                }.value
+                responseData["automation"] = automationState.label
+                switch automationState {
+                case .granted:
+                    responseMessage = "Automation (Apple Events) status: granted"
+                    isSuccess = true
+                case .denied:
+                    responseMessage = "Automation (Apple Events) status: denied. Enable Finder and System Events in System Settings > Privacy & Security > Automation."
+                    isSuccess = false
+                default:
+                    responseMessage = "prompt shown"
+                    isSuccess = true
+                }
+            } else {
+                responseMessage = "already requested recently"
+                responseData["automation"] = "rate_limited"
+                isSuccess = false
+            }
             
+        case "droppy_add":
+            let outcome = await MainActor.run { DroppyBridge.addPaths(req.arguments?["paths"] ?? "") }
+            isSuccess = outcome.success
+            responseMessage = outcome.message
+
         default:
             responseMessage = "Unhandled command: \(cmd)"
             isSuccess = false

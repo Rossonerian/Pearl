@@ -1,6 +1,6 @@
 # Pearl UI Design System & Engineering Specification (`DESIGN.md`)
 
-**Version:** 3.2.0 ("Precision Hardware Instrument")  
+**Version:** 3.3.0 ("Precision Hardware Instrument")  
 **Target Platform:** macOS 26.0+ / macOS 27 "Golden Gate"  
 **Hardware Reference:** MacBook Neo (Apple Silicon A18 Pro, 8 GB Unified Memory, 60 Hz Fixed Display, Notchless)  
 **Standard:** UI Engineering Protocol (Senior Product Designer, Creative Director & Frontend Engineer)
@@ -86,7 +86,7 @@ let statusDenied       = NSColor.systemRed     // Kill switch / destructive eras
 
 ### 3.2 Menu Bar Status Item (`StatusItemController`)
 - SF Symbol icon (`waveform.circle.fill`, `13 pt` medium).
-- Version header: `Pearl 3.2.0`.
+- Version header: `Pearl 3.3.0`.
 - Actions: `Toggle HUD (⌃⌥Space)`, inline **Persona** submenu (`Executive`, `Ultron`, `Jarvis` with active checkmark), `Settings... (⌘,)`, `Setup Guide...`, and `Quit Pearl (⌘Q)`.
 
 ### 3.3 Settings Panel & Onboarding Walkthrough

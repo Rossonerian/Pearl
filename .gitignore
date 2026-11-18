@@ -35,3 +35,14 @@ dist/
 archives/
 *.dmg
 *.zip
+
+# Secrets & Signing Material
+.env
+*.p8
+*.p12
+*.key
+*.pem
+
+# Xcode / SwiftPM per-user state
+xcuserdata/
+.swiftpm/

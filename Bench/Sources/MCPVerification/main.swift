@@ -27,7 +27,7 @@ struct MCPVerificationRunner {
         ]
         var trialCounter = 1
         
-        let projectRoot = URL(fileURLWithPath: "/Users/rossonerian/Projects/Pearl")
+        let projectRoot = PearlRepo.root
         let pearlDir = PearlStoragePaths.supportDirectory
         let auditLogURL = pearlDir.appendingPathComponent("audit.log")
         
@@ -66,7 +66,7 @@ struct MCPVerificationRunner {
         
         assert(protoVer == "2024-11-05", "Protocol version mismatch: \(protoVer)")
         assert(serverName == "Pearl", "Server name mismatch: \(serverName)")
-        assert(serverVersion == "2.0.0", "Server version mismatch: \(serverVersion)")
+        assert(serverVersion == PearlConfig.currentVersion, "Server version mismatch: \(serverVersion)")
         assert(capabilities["tools"] != nil, "Missing tools capability")
         print(String(format: "  ✓ Handshake initialize OK (%.3f ms): %@ v%@", initLatency, serverName, serverVersion))
         
@@ -352,8 +352,8 @@ struct MCPVerificationRunner {
                 readBuf.append(chunk)
             }
             let respLine = String(data: readBuf, encoding: .utf8) ?? ""
-            assert(respLine.contains("\"name\":\"Pearl\"") && respLine.contains("\"version\":\"2.0.0\""), "Subprocess stdio response mismatch: \(respLine)")
-            print("  ✓ Subprocess stdio response verified: Pearl 2.0.0")
+            assert(respLine.contains("\"name\":\"Pearl\"") && respLine.contains("\"version\":\"\(PearlConfig.currentVersion)\""), "Subprocess stdio response mismatch: \(respLine)")
+            print("  ✓ Subprocess stdio response verified: Pearl \(PearlConfig.currentVersion)")
             
             // Close stdin (EOF) -> verify clean termination
             try? inPipe.fileHandleForWriting.close()

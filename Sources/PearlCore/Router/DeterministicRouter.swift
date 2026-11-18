@@ -153,7 +153,12 @@ public final class DeterministicRouter: Sendable {
            lowerNoQuestion == "undo the last action" || lowerNoQuestion == "undo last action" {
             return ResolvedIntent(toolName: "undo", arguments: [:], confidence: 1.0)
         }
-        
+
+        // 2b. Clock and calendar questions are answered from the system clock, never by a model
+        if let timeArguments = LocalTimeAnswer.match(lower) {
+            return ResolvedIntent(toolName: "local_time", arguments: timeArguments, confidence: 1.0)
+        }
+
         // 3. Battery Intent
         if lower.contains("battery") || lower.contains("power level") || lower.contains("charging") || lower.contains("plugged into power") {
             return ResolvedIntent(toolName: "battery", arguments: [:], confidence: 1.0)

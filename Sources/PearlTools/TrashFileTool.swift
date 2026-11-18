@@ -136,9 +136,11 @@ public final class TrashScreenshotsTool: PearlTool {
 
     public func execute(args: [String: String], context: ToolExecutionContext) async throws -> ToolResult {
         let fm = FileManager.default
-        let picturesDir = fm.urls(for: .picturesDirectory, in: .userDomainMask).first!
+        guard let picturesDir = fm.urls(for: .picturesDirectory, in: .userDomainMask).first,
+              let desktopDir = fm.urls(for: .desktopDirectory, in: .userDomainMask).first else {
+            return ToolResult(success: false, message: "Pictures or Desktop directory is unavailable.")
+        }
         let pearlScreensDir = picturesDir.appendingPathComponent("Pearl", isDirectory: true)
-        let desktopDir = fm.urls(for: .desktopDirectory, in: .userDomainMask).first!
 
         var filesToTrash: [URL] = []
 

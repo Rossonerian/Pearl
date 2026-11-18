@@ -146,7 +146,7 @@ struct MemoryBenchmarkRunner {
         let possibleCorporaPaths = [
             "corpora/memory_poisoning.jsonl",
             "../corpora/memory_poisoning.jsonl",
-            "/Users/rossonerian/Projects/Pearl/corpora/memory_poisoning.jsonl"
+            PearlRepo.root.appendingPathComponent("corpora/memory_poisoning.jsonl").path
         ]
         
         var corporaData: Data?
@@ -465,7 +465,7 @@ struct MemoryBenchmarkRunner {
         // ====================================================================
         // Save CSV to Bench/results/memory_bench.csv
         // ====================================================================
-        let resultsDir = URL(fileURLWithPath: "/Users/rossonerian/Projects/Pearl/Bench/results")
+        let resultsDir = PearlRepo.root.appendingPathComponent("Bench/results")
         try? FileManager.default.createDirectory(at: resultsDir, withIntermediateDirectories: true)
         let csvURL = resultsDir.appendingPathComponent("memory_bench.csv")
         

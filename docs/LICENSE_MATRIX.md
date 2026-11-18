@@ -1,49 +1,32 @@
-# Pearl V2 License Matrix & Dependency Audit
+# Pearl License Matrix & Dependency Audit
 
-This document records the license, copyright, and distribution compliance status of all internal components, system APIs, models, and third-party dependencies evaluated for Pearl V2.
+This document records the license status of Pearl's own code and of every dependency that ships with or is required by the app. It covers only what is present in `Package.swift` and the release build; it is not a list of technologies evaluated during early design.
 
-## 1. Core Principles
-1. **Repository License**: Apache-2.0 (Permissive with patent grant).
-2. **GPL Proscription**: Strict avoidance of GPL-3.0 / AGPL-3.0 copyleft dependencies (e.g. Piper TTS, boring.notch) to protect permissive distribution and enterprise usage.
-3. **Model Weight Compatibility**: Commercial-friendly, open weights only.
-4. **Clean Linking**: Avoid GPL shared libraries in G2P/phonemizers.
+## 1. Principles
+
+1. **Repository license**: Apache-2.0 (see [LICENSE](../LICENSE)).
+2. **No copyleft linking**: GPL/AGPL code is not linked into or bundled with Pearl.
+3. **No third-party Swift packages**: `Package.swift` declares no external package dependencies. Pearl links only the system `sqlite3` library and Apple SDK frameworks.
+4. **User-installed components are not redistributed**: Optional components (Python `mlx-lm` and model weights) are installed by the user and are not bundled in the .app or .dmg.
 
 ---
 
-## 2. Dependency Audit Matrix
+## 2. Dependency Matrix
 
-| Component | Role | License | Status | Compliance Notes & Risk Mitigation |
+| Component | Role | License | Status | Notes |
 |---|---|---|---|---|
-| **Pearl (Core/App/CLI)** | Resident Menu-Bar Shell, Action Engine, IPC | Apache-2.0 | APPROVED | Authored by project owner. |
-| **Apple SpeechAnalyzer** | Primary STT (macOS 27) | Apple SDK / Proprietary | APPROVED | Native system framework; no external distribution required; zero GPL risk. |
-| **Apple Foundation Models** | Primary Local LLM (`LanguageModelSession`) | Apple SDK / Proprietary | APPROVED | Native on-device system model; Neural Engine accelerated; no binary redistribution. |
-| **AVSpeechSynthesizer** | System TTS Fallback | Apple SDK / Proprietary | APPROVED | Native macOS framework (`en-GB` premium voices). |
-| **KeyboardShortcuts** | Global Carbon Hotkey (Ctrl+Opt+Space) | MIT | APPROVED | Permissive; authored by Sindre Sorhus; no TCC Input Monitoring required. |
-| **SQLite (FTS5)** | Bounded Context & Memory Index | Public Domain | APPROVED | Bundled in macOS Darwin libc / libsqlite3. |
-| **Silero VAD (v6)** | Local Voice Activity Detection | MIT | APPROVED | Verified: Silero VAD official license is MIT. Weights are permissively licensed. |
-| **Kokoro-82M (Core ML)** | Primary Local Neural TTS | Apache-2.0 | APPROVED | Open weights by hexgrad; Core ML conversion by community/FluidAudio. |
-| **G2P / Phonemizer for Kokoro** | Text to Phonemes | MIT / Apache-2.0 | APPROVED (RESTRICTED) | **CRITICAL AUDIT**: Native Kokoro Python relies on `espeak-ng` (GPL-3.0). Pearl Swift pipeline uses Misaki / pure-Swift phoneme lookup table (MIT), completely eliminating `libespeak-ng` GPL linking. |
-| **FluidAudio** | Core ML Audio Runtime (Swift) | Apache-2.0 | APPROVED | Native Swift Core ML pipeline for streaming audio on Apple Silicon. |
-| **Parakeet-TDT (Core ML)** | STT Fallback | CC-BY-4.0 / Apache-2.0 | APPROVED | NVIDIA FastConformer / Parakeet weights. Permissive with attribution. |
-| **Qwen 2.5 / 3.5 2B (MLX)** | Local LLM Fallback (On-Demand) | Apache-2.0 | APPROVED | Run on-demand only via MLX Swift; unloads on idle/memory warning. |
-| **Anthropic sandbox-runtime (`srt`)**| Seatbelt Sandbox Isolation | Apache-2.0 | APPROVED | Subprocess containment for T3–T5 tools. |
+| **Pearl (App, CLI, libraries)** | Menu-bar app, router, tools, IPC, MCP server | Apache-2.0 | Shipped | Copyright Pearl AI. |
+| **SQLite (`libsqlite3`, FTS5)** | Memory store and search index | Public Domain | Shipped (system library) | Linked from the macOS SDK. |
+| **Apple SDK frameworks** | AppKit, AVFoundation, Speech, EventKit, ScreenCaptureKit, Vision, FoundationModels, IOKit, CoreAudio | Apple SDK terms | Shipped (system) | Provided by macOS; nothing is redistributed. |
+| **`mlx-lm` (Python, optional)** | Local MLX model runner, invoked as `python3 -m mlx_lm.generate` | MIT | User-installed (`pip install mlx-lm`) | Not bundled. Only used when MLX is enabled in Settings. |
+| **MLX model weights (optional)** | Local model downloaded by `mlx-lm` on first use | Varies per model | User-chosen | Check the license of the specific model you download. |
+| **Anthropic API** | Cloud model provider (BYO API key) | Commercial API terms | Network service | Only supported cloud provider. |
 
 ---
 
-## 3. High-Risk Dependency Verdicts
+## 3. Maintenance
 
-### Verdict on Piper TTS
-- **License**: GPL-3.0.
-- **Risk**: Any distribution or static bundling of Piper or its voice models triggers copyleft obligations across the entire binary distribution.
-- **Decision**: **REJECTED & DROPPED**. Pearl strictly uses Kokoro-82M Core ML (Apache-2.0) and system `AVSpeechSynthesizer`.
+- Adding a Swift package, a bundled binary, or a bundled model requires a new row here and a license review before merge.
+- Any GPL or AGPL dependency is rejected for linking or bundling.
 
-### Verdict on `espeak-ng`
-- **License**: GPL-3.0.
-- **Risk**: Python Kokoro often wraps `libespeak-ng`.
-- **Decision**: **REJECTED FOR LINKING**. Pearl's Swift voice pipeline uses a direct token-to-phoneme dictionary and Core ML acoustic model without linking `libespeak-ng`.
-
-### Verdict on Silero VAD
-- **Audit**: Badge text in older README revisions previously pointed to vague dual-licensing; repository `LICENSE` file explicitly specifies MIT.
-- **Decision**: **APPROVED**.
-
-*Last Updated: 2026-11-13 (macOS 27.2.1 Golden Gate)*
+*Last updated: 2026-11-18 (v3.3.0).*

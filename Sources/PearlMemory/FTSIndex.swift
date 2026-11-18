@@ -684,8 +684,9 @@ public actor FTSIndex {
     public func search(query: String, category: MemoryCategory? = nil, topK: Int = 5) -> [MemorySnippet] {
         guard let db = db else { return [] }
         
-        let sanitized = sanitizeFTSQuery(query)
-        guard !sanitized.isEmpty else { return [] }
+        guard let plan = FTSQueryBuilder.plan(for: query) else { return [] }
+        // Over-fetch candidates by BM25 rank, then keep only those covering enough query terms.
+        let candidateLimit = max(50, max(1, min(topK, ContextBudget.maxRetrievedSnippets)) * 10)
         
         let effectiveLimit = max(1, min(topK, ContextBudget.maxRetrievedSnippets))
         
@@ -714,12 +715,12 @@ public actor FTSIndex {
         }
         defer { sqlite3_finalize(stmt) }
         
-        sqlite3_bind_text(stmt, 1, (sanitized as NSString).utf8String, -1, nil)
+        sqlite3_bind_text(stmt, 1, (plan.match as NSString).utf8String, -1, nil)
         if let cat = category {
             sqlite3_bind_text(stmt, 2, (cat.rawValue as NSString).utf8String, -1, nil)
-            sqlite3_bind_int(stmt, 3, Int32(effectiveLimit))
+            sqlite3_bind_int(stmt, 3, Int32(candidateLimit))
         } else {
-            sqlite3_bind_int(stmt, 2, Int32(effectiveLimit))
+            sqlite3_bind_int(stmt, 2, Int32(candidateLimit))
         }
         
         var results: [MemorySnippet] = []
@@ -731,8 +732,12 @@ public actor FTSIndex {
             let content = sqlite3_column_text(stmt, 4).map { String(cString: $0) } ?? ""
             let rank = sqlite3_column_double(stmt, 5)
             
+            // Relevance gate: skip candidates that match too few query terms.
+            if FTSQueryBuilder.matchCount(of: plan.terms, in: content) < plan.minimumMatches { continue }
+            if results.count >= effectiveLimit { break }
+
             let parsedCategory = MemoryCategory(rawValue: sourceType) ?? .semantic
-            
+
             results.append(
                 MemorySnippet(
                     id: id,
@@ -836,11 +841,4 @@ public actor FTSIndex {
         }
     }
     
-    private func sanitizeFTSQuery(_ query: String) -> String {
-        let tokens = query.components(separatedBy: CharacterSet.alphanumerics.inverted)
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
-        guard !tokens.isEmpty else { return "" }
-        return tokens.map { "\"\($0)\"*" }.joined(separator: " OR ")
-    }
 }

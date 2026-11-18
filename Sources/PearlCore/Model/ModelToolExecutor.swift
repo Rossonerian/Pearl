@@ -171,7 +171,7 @@ public final class ModelToolExecutor: Sendable {
             )
             
             do {
-                let result = try await withTimeout(seconds: timeoutSeconds) {
+                let result = try await withTimeout(tool: tool.name, seconds: timeoutSeconds) {
                     try await self.policyEngine.execute(tool: tool, args: call.arguments, context: effectiveContext)
                 }
                 results.append(result)
@@ -203,19 +203,53 @@ public final class ModelToolExecutor: Sendable {
         )
     }
     
-    private func withTimeout<T: Sendable>(seconds: Double, operation: @escaping @Sendable () async throws -> T) async throws -> T {
-        try await withThrowingTaskGroup(of: T.self) { group in
-            group.addTask {
-                try await operation()
+    /// Returns `executionTimeout` for `tool` once `seconds` elapse, even if the work ignores cancellation.
+    ///
+    /// A `TaskGroup` cannot bound such work: when the timeout child throws, the group still awaits every
+    /// child on scope exit, so a non-cancellable tool (for example Vision OCR behind a checked continuation)
+    /// held the turn for the full duration. Here the work runs in its own task and the caller is resumed by
+    /// whichever finishes first. Work that outlives the deadline is cancelled but allowed to finish unobserved.
+    private func withTimeout<T: Sendable>(
+        tool: String,
+        seconds: Double,
+        operation: @escaping @Sendable () async throws -> T
+    ) async throws -> T {
+        let work = Task { try await operation() }
+        let gate = SingleResumeGate()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<T, Error>) in
+                let timer = Task {
+                    try? await Task.sleep(nanoseconds: UInt64(max(0, seconds) * 1_000_000_000))
+                    guard !Task.isCancelled else { return }
+                    if gate.claim() {
+                        work.cancel()
+                        continuation.resume(throwing: ModelToolExecutionError.executionTimeout(tool: tool, seconds: seconds))
+                    }
+                }
+                Task {
+                    let outcome = await work.result
+                    timer.cancel()
+                    if gate.claim() {
+                        continuation.resume(with: outcome)
+                    }
+                }
             }
-            group.addTask {
-                try await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
-                throw ModelToolExecutionError.executionTimeout(tool: "operation", seconds: seconds)
-            }
-            
-            let result = try await group.next()!
-            group.cancelAll()
-            return result
+        } onCancel: {
+            work.cancel()
         }
+    }
+}
+
+/// Guarantees a checked continuation is resumed exactly once when the work and the timer race.
+private final class SingleResumeGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var claimed = false
+
+    func claim() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        if claimed { return false }
+        claimed = true
+        return true
     }
 }

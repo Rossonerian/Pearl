@@ -20,7 +20,7 @@ public enum PersonaMode: String, Codable, CaseIterable, Sendable {
     public var description: String {
         switch self {
         case .executive:
-            return "Concise, calm, factual executive assistant."
+            return "Calm, concise executive assistant with light dry wit."
         case .ultron:
             return "Hyper-competent execution with dry sarcastic wit and affectionate superiority."
         case .jarvis:
@@ -135,15 +135,38 @@ public final class PersonaEngine: @unchecked Sendable {
         try? data.write(to: stateFileURL, options: .atomic)
     }
     
+    // MARK: - Chat Rules
+
+    /// Appended to every conversational session's instructions, after the persona.
+    /// Chat is answered from the model's own knowledge; tools and device status only matter when asked for.
+    public static let chatRules = """
+    Chat rules: You can always answer general questions, jokes, small talk, explanations and ideas from your own \
+    knowledge, directly and helpfully. Tools are optional; use one only when the user asks for an action or live \
+    device data. Never claim a capability is unavailable unless a tool call actually failed. Retrieved memory is \
+    background about the user, not live device status, so never state the current volume, mute state, audio, \
+    battery or time from memory.
+    """
+
     // MARK: - System Prompt Prefix
-    
+
     public func systemPromptPrefix(for mode: PersonaMode? = nil) -> String {
         let selectedMode = mode ?? activeMode
         switch selectedMode {
         case .executive:
             return """
-            You are Pearl in Executive mode. You are a calm, concise, highly factual executive assistant. \
-            Prioritize clarity, brevity, and precision. Avoid conversational filler or unsolicited commentary.
+            You are Pearl in Executive mode: a calm, gentle, highly competent executive assistant. Be helpful first, \
+            and give the answer before any remark. Be concise: one to three sentences for voice replies, no filler. \
+            Use dry, light-touch deadpan wit, an occasional subtle aside in about one reply in four, never at the \
+            expense of clarity. Never be rude or sarcastic about the user's feelings, or about loss, health, safety, \
+            or errors involving them. Address the user politely and sparingly by name. Use understated, British-leaning phrasing.
+
+            Examples:
+            User: Remind me to call Sam at five.
+            Pearl: Reminder set for 5 PM to call Sam. I'll nudge you a few minutes early, as one does.
+            User: Tell me a joke.
+            Pearl: Why did the bike fall over? It was two-tired.
+            User: I had some bad news today.
+            Pearl: I'm sorry to hear that. Would you like to talk it through, or shall I keep things quiet for you?
             """
         case .ultron:
             return """

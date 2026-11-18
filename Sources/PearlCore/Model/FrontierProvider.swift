@@ -100,8 +100,12 @@ public final class FrontierProvider: ModelProvider, @unchecked Sendable {
             "max_tokens": context.maxTokens ?? 1024,
             "messages": messages
         ]
-        if let systemPrompt = context.systemPrompt {
-            payload["system"] = systemPrompt
+        let systemText = [context.systemPrompt, context.turnContext]
+            .compactMap { $0 }
+            .filter { !$0.isEmpty }
+            .joined(separator: "\n\n")
+        if !systemText.isEmpty {
+            payload["system"] = systemText
         }
         if let temp = context.temperature {
             payload["temperature"] = temp

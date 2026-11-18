@@ -410,7 +410,7 @@ public final class MCPServer: @unchecked Sendable {
             ]),
             "serverInfo": .object([
                 "name": .string("Pearl"),
-                "version": .string("2.0.0")
+                "version": .string(PearlConfig.currentVersion)
             ])
         ])
         return JSONRPCResponse(id: id, result: result)

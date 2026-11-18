@@ -16,31 +16,38 @@ public final class FallbackChain: Sendable {
     public let frontier: FrontierProvider
     public let pccEnabled: Bool
     public let mlxEnabled: Bool
-    
+    /// Upper bound on the on-device Apple FM step before the chain falls through to the next tier.
+    public let appleFMTimeoutSeconds: Double
+
     public init(
         appleFM: AppleFMProvider = AppleFMProvider(),
         mlxProvider: MLXProvider = .shared,
         frontier: FrontierProvider = FrontierProvider(),
         pccEnabled: Bool = PearlConfig.load().pccEnabled,
-        mlxEnabled: Bool = PearlConfig.load().mlxEnabled
+        mlxEnabled: Bool = PearlConfig.load().mlxEnabled,
+        appleFMTimeoutSeconds: Double = 25
     ) {
         self.appleFM = appleFM
         self.mlxProvider = mlxProvider
         self.frontier = frontier
         self.pccEnabled = pccEnabled
         self.mlxEnabled = mlxEnabled
+        self.appleFMTimeoutSeconds = appleFMTimeoutSeconds
     }
-    
+
     public func process(
         utterance: String,
         context: ModelExecutionContext = ModelExecutionContext()
     ) async -> ModelResponse {
         var failureLog: [ChainStepFailure] = []
-        
-        // 1. Step 1: On-device Apple Foundation Models
+
+        // 1. Step 1: On-device Apple Foundation Models (bounded by appleFMTimeoutSeconds)
         if !context.forceEscalation {
             do {
-                let response = try await appleFM.generate(prompt: utterance, context: context)
+                let appleFM = self.appleFM
+                let response = try await fmWithTimeout(seconds: appleFMTimeoutSeconds) {
+                    try await appleFM.generate(prompt: utterance, context: context)
+                }
                 return response
             } catch {
                 failureLog.append(ChainStepFailure(

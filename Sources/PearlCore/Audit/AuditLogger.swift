@@ -11,8 +11,12 @@ public struct AuditRecord: Codable, Sendable {
     public let tier: Int
     public let trustState: String
     public let success: Bool
+    /// Lifecycle marker: `pending` (pre-execution record for T3+ actions, `success` is false until the
+    /// outcome record follows), `success`, `failure`, `denied`, or `confirmation_required`. Nil on records
+    /// written before this field existed; those keep their original hash payload and still verify.
+    public let outcome: String?
     
-    public init(seq: Int, timestamp: String, prevHash: String, entryHash: String, tool: String, args: [String: String], tier: Int, trustState: String, success: Bool) {
+    public init(seq: Int, timestamp: String, prevHash: String, entryHash: String, tool: String, args: [String: String], tier: Int, trustState: String, success: Bool, outcome: String? = nil) {
         self.seq = seq
         self.timestamp = timestamp
         self.prevHash = prevHash
@@ -22,6 +26,7 @@ public struct AuditRecord: Codable, Sendable {
         self.tier = tier
         self.trustState = trustState
         self.success = success
+        self.outcome = outcome
     }
     
     public static func formatArgs(_ args: [String: String]) -> String {
@@ -37,10 +42,15 @@ public struct AuditRecord: Codable, Sendable {
         args: [String: String],
         tier: Int,
         trustState: String,
-        success: Bool
+        success: Bool,
+        outcome: String? = nil
     ) -> String {
         let formatted = formatArgs(args)
-        let rawPayload = "\(seq)|\(timestamp)|\(prevHash)|\(tool)|\(formatted)|\(tier)|\(trustState)|\(success)"
+        var rawPayload = "\(seq)|\(timestamp)|\(prevHash)|\(tool)|\(formatted)|\(tier)|\(trustState)|\(success)"
+        // Appended only when present so legacy records (outcome nil) hash exactly as they did before.
+        if let outcome {
+            rawPayload += "|outcome=\(outcome)"
+        }
         let digest = SHA256.hash(data: Data(rawPayload.utf8))
         return digest.compactMap { String(format: "%02x", $0) }.joined()
     }
@@ -54,7 +64,8 @@ public struct AuditRecord: Codable, Sendable {
             args: args,
             tier: tier,
             trustState: trustState,
-            success: success
+            success: success,
+            outcome: outcome
         )
     }
 }
@@ -76,6 +87,8 @@ public actor AuditLogger {
     
     public private(set) var isChainCorrupted: Bool = false
     public private(set) var chainIntegrityError: String? = nil
+    /// Description of the most recent failed append, or nil if the last append succeeded.
+    public private(set) var lastWriteError: String? = nil
     
     public init(directory: URL? = nil) {
         let dir = directory ?? PearlStoragePaths.supportDirectory
@@ -123,8 +136,11 @@ public actor AuditLogger {
         return (record.seq, record.entryHash)
     }
     
-    public func log(tool: String, args: [String: String], tier: ToolTier, trustState: TrustLevel, success: Bool) {
-        currentSeq += 1
+    /// Appends a hash-chained record. Returns `false` when the record could not be made durable
+    /// (see `lastWriteError`); the chain head is not advanced in that case.
+    @discardableResult
+    public func log(tool: String, args: [String: String], tier: ToolTier, trustState: TrustLevel, success: Bool, outcome: String? = nil) -> Bool {
+        let nextSeq = currentSeq + 1
         let isoDate = ISO8601DateFormatter().string(from: Date())
         
         // Redact potential secrets in args
@@ -139,18 +155,19 @@ public actor AuditLogger {
         }
         
         let hashString = AuditRecord.computeHash(
-            seq: currentSeq,
+            seq: nextSeq,
             timestamp: isoDate,
             prevHash: lastHash,
             tool: tool,
             args: safeArgs,
             tier: tier.rawValue,
             trustState: trustState.rawValue,
-            success: success
+            success: success,
+            outcome: outcome
         )
         
         let record = AuditRecord(
-            seq: currentSeq,
+            seq: nextSeq,
             timestamp: isoDate,
             prevHash: lastHash,
             entryHash: hashString,
@@ -158,25 +175,45 @@ public actor AuditLogger {
             args: safeArgs,
             tier: tier.rawValue,
             trustState: trustState.rawValue,
-            success: success
+            success: success,
+            outcome: outcome
         )
         
-        lastHash = hashString
-        
-        // Durable, fsync-guaranteed disk append
-        if let lineData = try? JSONEncoder().encode(record),
-           var lineStr = String(data: lineData, encoding: .utf8) {
-            lineStr.append("\n")
-            if let writeData = lineStr.data(using: .utf8) {
-                if let fileHandle = try? FileHandle(forWritingTo: logFileURL) {
-                    fileHandle.seekToEndOfFile()
-                    fileHandle.write(writeData)
-                    try? fileHandle.synchronize()
-                    try? fileHandle.close()
-                } else {
-                    try? writeData.write(to: logFileURL, options: .atomic)
-                }
+        // Advance the chain head only after the record is durably on disk. A failed write leaves
+        // seq/hash unchanged so the next entry continues the chain without a gap or a dangling hash.
+        do {
+            let lineData = try JSONEncoder().encode(record)
+            try appendLine(lineData + Data("\n".utf8))
+            currentSeq = nextSeq
+            lastHash = hashString
+            lastWriteError = nil
+            return true
+        } catch {
+            lastWriteError = error.localizedDescription
+            NSLog("[AuditLogger] ERROR: failed to append audit record seq=%d tool=%@: %@", nextSeq, tool, error.localizedDescription)
+            return false
+        }
+    }
+    
+    /// Appends one line with fsync. Throws on any failure; never replaces existing log contents.
+    /// If the write or fsync fails after bytes reached the file, they are truncated back to the
+    /// pre-write offset so no torn (partial) JSON line is left in the chain.
+    private func appendLine(_ data: Data) throws {
+        if !FileManager.default.fileExists(atPath: logFileURL.path) {
+            guard FileManager.default.createFile(atPath: logFileURL.path, contents: nil, attributes: [.posixPermissions: 0o600]) else {
+                throw CocoaError(.fileWriteUnknown, userInfo: [NSFilePathErrorKey: logFileURL.path])
             }
+        }
+        let handle = try FileHandle(forWritingTo: logFileURL)
+        defer { try? handle.close() }
+        let offset = try handle.seekToEnd()
+        do {
+            try handle.write(contentsOf: data)
+            try handle.synchronize()
+        } catch {
+            try? handle.truncate(atOffset: offset)
+            try? handle.synchronize()
+            throw error
         }
     }
 }

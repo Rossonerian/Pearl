@@ -1,3 +1,5 @@
+> **Historical planning document.** This describes the V2 plan as it was written. Shipped behavior differs: Pearl v3.3 has no Sparkle or in-app updater (updates are delivered through Homebrew), and the only supported cloud provider is Anthropic. See README.md and PRIVACY.md for current facts.
+
 # Pearl V2 Plan: V1 to V2 Migration
 
 Status: draft for owner review. Date: 2026-11-13. Target device: MacBook Neo (A18 Pro, 8 GB, 60 Hz, no notch), macOS 27 "Golden Gate".

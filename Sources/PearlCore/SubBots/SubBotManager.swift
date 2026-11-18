@@ -361,7 +361,7 @@ public final class SubBotManager: @unchecked Sendable {
             }
             var request = URLRequest(url: url)
             request.timeoutInterval = 10.0
-            request.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Pearl/3.2 SubBot", forHTTPHeaderField: "User-Agent")
+            request.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Pearl/\(PearlConfig.currentVersion) SubBot", forHTTPHeaderField: "User-Agent")
             return try await URLSession.shared.data(for: request)
         }
     }
@@ -517,7 +517,7 @@ public final class SubBotManager: @unchecked Sendable {
         }
         
         // Optional Firecrawl API enhancement
-        if let apiKey = firecrawlApiKey, !apiKey.isEmpty {
+        if let apiKey = resolvedFirecrawlKey() {
             if let firecrawlResult = try? await searchWithFirecrawl(query: trimmedQuery, limit: task.limit, apiKey: apiKey) {
                 let duration = (CFAbsoluteTimeGetCurrent() - startTime) * 1000.0
                 return SubBotResult(
@@ -1148,6 +1148,17 @@ public final class SubBotManager: @unchecked Sendable {
     }
     
     // MARK: - Firecrawl API Optional Helper
+    
+    /// Keychain is the primary source; the in-memory config value is a fallback for callers that set it directly.
+    private func resolvedFirecrawlKey() -> String? {
+        if let key = try? KeychainService.shared.loadKey(account: PearlConfig.firecrawlKeychainAccount), !key.isEmpty {
+            return key
+        }
+        if let key = firecrawlApiKey, !key.isEmpty {
+            return key
+        }
+        return nil
+    }
     
     private func searchWithFirecrawl(query: String, limit: Int, apiKey: String) async throws -> (markdown: String, urls: [String])? {
         guard let url = URL(string: "https://api.firecrawl.dev/v1/search") else { return nil }

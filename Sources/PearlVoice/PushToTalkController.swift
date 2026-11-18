@@ -16,7 +16,9 @@ public final class PushToTalkController: @unchecked Sendable {
     
     public var onStateChanged: ((PTTState) -> Void)?
     public var onUtteranceReadyForDispatch: (([Float]) -> Void)?
-    
+    /// Called on the main queue when microphone capture cannot start (e.g. no input device or permission denied).
+    public var onCaptureFailed: ((Error) -> Void)?
+
     public init() {
         AudioCaptureEngine.shared.onAudioBufferReceived = { [weak self] buffer in
             self?.queue.async {
@@ -39,8 +41,17 @@ public final class PushToTalkController: @unchecked Sendable {
             self.state = .listening
             self.capturedSamples.removeAll(keepingCapacity: true)
             
-            try? AudioCaptureEngine.shared.startCapture()
-            
+            do {
+                try AudioCaptureEngine.shared.startCapture()
+            } catch {
+                self.state = .idle
+                DispatchQueue.main.async {
+                    self.onCaptureFailed?(error)
+                    self.onStateChanged?(.idle)
+                }
+                return
+            }
+
             DispatchQueue.main.async {
                 self.onStateChanged?(.listening)
             }

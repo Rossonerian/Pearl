@@ -12,6 +12,8 @@ public struct PearlConfig: Codable, Sendable {
     public var bargeInEnabled: Bool
     public var pushToTalkDefault: Bool
     public var maxContextTokens: Int
+    /// Unused: storage locations come from `PearlStoragePaths.supportDirectory`. Kept only so existing
+    /// config.json files still decode.
     public var memoryDirectory: String
     public var monthlySpendCapUSD: Double
     public var maxTokensPerTurn: Int
@@ -137,19 +139,56 @@ public struct PearlConfig: Codable, Sendable {
         return defaultConfigurationDirectory.appendingPathComponent("config.json")
     }
     
+    /// Keychain account under which the Firecrawl API key is stored (service: `KeychainService.defaultService`).
+    public static let firecrawlKeychainAccount = "firecrawl"
+    
+    /// Deletes the Firecrawl API key from the Keychain. Only an explicit user action calls this:
+    /// `save()` with a nil or empty key intentionally leaves the Keychain item untouched.
+    public static func clearFirecrawlKey() throws {
+        try KeychainService.shared.deleteKey(account: firecrawlKeychainAccount)
+    }
+    
     public static func load() -> PearlConfig {
         let fileURL = defaultConfigFileURL
-        guard let data = try? Data(contentsOf: fileURL),
-              var config = try? JSONDecoder().decode(PearlConfig.self, from: data) else {
+        guard FileManager.default.fileExists(atPath: fileURL.path) else {
             let defaultConfig = PearlConfig()
             defaultConfig.save()
             return defaultConfig
         }
+        guard let data = try? Data(contentsOf: fileURL),
+              var config = try? JSONDecoder().decode(PearlConfig.self, from: data) else {
+            return recoverFromUnreadableConfig(at: fileURL)
+        }
+        var needsSave = false
         if config.version.compare(currentVersion, options: .numeric) == .orderedAscending {
             config.version = currentVersion
+            needsSave = true
+        }
+        // Migrate a plaintext Firecrawl key from config.json into the Keychain (save() blanks it on disk).
+        if let key = config.firecrawlApiKey, !key.isEmpty {
+            needsSave = true
+        }
+        if needsSave {
             config.save()
         }
         return config
+    }
+    
+    /// Never overwrite a config file we could not decode. The unreadable file is copied aside first;
+    /// if that copy fails the original is left untouched and defaults are used for this session only.
+    private static func recoverFromUnreadableConfig(at fileURL: URL) -> PearlConfig {
+        let stamp = Int(Date().timeIntervalSince1970 * 1000)
+        let backupURL = fileURL.deletingLastPathComponent().appendingPathComponent("config.json.corrupt-\(stamp)")
+        do {
+            try FileManager.default.copyItem(at: fileURL, to: backupURL)
+        } catch {
+            NSLog("[PearlConfig] ERROR: config.json is unreadable and could not be backed up (%@). Leaving it untouched; using defaults for this session.", error.localizedDescription)
+            return PearlConfig()
+        }
+        NSLog("[PearlConfig] ERROR: config.json is unreadable. Original preserved at %@; restoring defaults.", backupURL.path)
+        let defaultConfig = PearlConfig()
+        defaultConfig.save()
+        return defaultConfig
     }
     
     public func save() {
@@ -158,7 +197,20 @@ public struct PearlConfig: Codable, Sendable {
             .posixPermissions: 0o700
         ])
         let fileURL = PearlConfig.defaultConfigFileURL
-        if let data = try? JSONEncoder().encode(self) {
+        
+        // Move the Firecrawl key into the Keychain. Only blank it on disk if the Keychain write succeeded,
+        // so a Keychain failure can never lose the key.
+        var onDisk = self
+        if let key = firecrawlApiKey, !key.isEmpty {
+            do {
+                try KeychainService.shared.saveKey(key, account: PearlConfig.firecrawlKeychainAccount)
+                onDisk.firecrawlApiKey = nil
+            } catch {
+                NSLog("[PearlConfig] ERROR: could not store Firecrawl key in Keychain (%@); keeping it in config.json.", error.localizedDescription)
+            }
+        }
+        
+        if let data = try? JSONEncoder().encode(onDisk) {
             try? data.write(to: fileURL, options: .atomic)
             try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: fileURL.path)
         }

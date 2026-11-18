@@ -11,7 +11,9 @@ public final class ScreenshotTool: PearlTool {
     public init() {}
     
     public func execute(args: [String: String], context: ToolExecutionContext) async throws -> ToolResult {
-        let picturesDir = FileManager.default.urls(for: .picturesDirectory, in: .userDomainMask).first!
+        guard let picturesDir = FileManager.default.urls(for: .picturesDirectory, in: .userDomainMask).first else {
+            return ToolResult(success: false, message: "Pictures directory is unavailable.")
+        }
         let pearlScreensDir = picturesDir.appendingPathComponent("Pearl", isDirectory: true)
         
         try FileManager.default.createDirectory(at: pearlScreensDir, withIntermediateDirectories: true)

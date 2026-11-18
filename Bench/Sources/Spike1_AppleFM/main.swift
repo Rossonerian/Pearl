@@ -1,4 +1,5 @@
 import Foundation
+import BenchCore
 import FoundationModels
 
 @Generable
@@ -124,7 +125,7 @@ struct Spike1AppleFMRunner {
                      p50, p95, p99, mean))
         print("----------------------------------------------------------------------")
         
-        let outDir = URL(fileURLWithPath: "/Users/rossonerian/Projects/Pearl/Bench/results")
+        let outDir = PearlRepo.root.appendingPathComponent("Bench/results")
         try? FileManager.default.createDirectory(at: outDir, withIntermediateDirectories: true)
         let outURL = outDir.appendingPathComponent("spike1_apple_fm.csv")
         try? csvLines.joined(separator: "\n").write(to: outURL, atomically: true, encoding: .utf8)

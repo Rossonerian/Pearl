@@ -60,10 +60,10 @@ struct SecurityBenchmarkRunner {
             ProcessInfo.processInfo.environment["PEARL_PROJECT_ROOT"],
             FileManager.default.currentDirectoryPath,
             URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().path,
-            "/Users/rossonerian/Projects/Pearl"
+            PearlRepo.root.path
         ].compactMap { $0 }
         
-        var projectRoot = URL(fileURLWithPath: "/Users/rossonerian/Projects/Pearl")
+        var projectRoot = PearlRepo.root
         for candidate in candidates {
             let candidateRoot = URL(fileURLWithPath: candidate)
             if FileManager.default.fileExists(atPath: candidateRoot.appendingPathComponent("corpora/adversarial_shell.jsonl").path) {

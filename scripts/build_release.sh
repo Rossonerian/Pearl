@@ -2,11 +2,18 @@
 set -euo pipefail
 
 # ==============================================================================
-# Pearl V2 - Release Packaging, Code Signing & Notarization Harness
+# Pearl - Release Packaging, Code Signing & Notarization Harness
 # ==============================================================================
 # Compiles Pearl.app and pearl-cli, performs inside-out hardened runtime signing,
-# runs Gatekeeper verification, notarizes with Apple notarytool, staples, and
-# packages distributable .dmg and .zip bundles.
+# notarizes and staples the .app, then packages the stapled app into a .dmg
+# and/or .zip, which are notarized and stapled in turn.
+#
+# Order of operations:
+#   build -> assemble .app -> sign -> notarize+staple .app -> package DMG/ZIP
+#         -> notarize+staple DMG
+#
+# Updates are distributed via Homebrew (Casks/pearl.rb); there is no in-app
+# auto-updater.
 # ==============================================================================
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -15,6 +22,7 @@ DIST_DIR="${REPO_ROOT}/dist"
 APP_NAME="Pearl"
 BUNDLE_ID="ai.pearl.Pearl"
 VERSION="3.3.0"
+MIN_MACOS="26.0"
 ENTITLEMENTS="${REPO_ROOT}/App/Pearl.entitlements"
 
 # Defaults
@@ -35,6 +43,12 @@ Options:
   --zip                    Package as .zip
   --all-formats            Package both .dmg and .zip
   -h, --help               Show this help message
+
+Environment:
+  CODE_SIGN_IDENTITY       Default for --sign
+  NOTARY_PROFILE           Default for --notary-profile
+
+Requires macOS ${MIN_MACOS}+ and Xcode command line tools.
 EOF
     exit 0
 }
@@ -77,14 +91,23 @@ while [[ $# -gt 0 ]]; do
 done
 
 if [[ -z "${SIGN_IDENTITY}" && "${ADHOC}" == "false" ]]; then
-    echo "Notice: No signing identity specified. Defaulting to ad-hoc signing (-)."
-    echo "To sign with Apple Developer ID, pass --sign \"Developer ID Application: ...\""
-    SIGN_IDENTITY="-"
     ADHOC=true
+    SIGN_IDENTITY="-"
+    echo "=============================================================================="
+    echo " WARNING: No signing identity specified. Falling back to AD-HOC signing (-)."
+    echo " WARNING: Ad-hoc builds are NOT notarized and will be BLOCKED by Gatekeeper on"
+    echo " WARNING: other Macs. This output is only suitable for local testing."
+    echo " WARNING: For distribution, pass --sign \"Developer ID Application: ...\" and"
+    echo " WARNING: --notary-profile <KEYCHAIN_PROFILE>."
+    echo "=============================================================================="
+fi
+
+if [[ "${ADHOC}" == "true" ]]; then
+    echo "WARNING: Ad-hoc build. Gatekeeper will block this app on other Macs."
 fi
 
 echo "=============================================================================="
-echo " Building Pearl v${VERSION} in Release Configuration"
+echo " Building Pearl v${VERSION} in Release Configuration (macOS ${MIN_MACOS}+)"
 echo "=============================================================================="
 cd "${REPO_ROOT}"
 
@@ -122,6 +145,11 @@ cp "${CLI_BIN}" "${DIST_DIR}/${APP_NAME}.app/Contents/Helpers/pearl-cli"
 chmod +x "${DIST_DIR}/${APP_NAME}.app/Contents/MacOS/${APP_NAME}"
 chmod +x "${DIST_DIR}/${APP_NAME}.app/Contents/Helpers/pearl-cli"
 
+# Neural voice: the Kokoro server and its installer ship as resources; the user runs the installer later.
+cp "${SCRIPT_DIR}/pearl_tts_server.py" "${DIST_DIR}/${APP_NAME}.app/Contents/Resources/pearl_tts_server.py"
+cp "${SCRIPT_DIR}/install_voice.sh" "${DIST_DIR}/${APP_NAME}.app/Contents/Resources/install_voice.sh"
+chmod +x "${DIST_DIR}/${APP_NAME}.app/Contents/Resources/install_voice.sh"
+
 # Create Info.plist
 cat > "${DIST_DIR}/${APP_NAME}.app/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -147,25 +175,62 @@ cat > "${DIST_DIR}/${APP_NAME}.app/Contents/Info.plist" <<EOF
     <key>CFBundleVersion</key>
     <string>${VERSION}</string>
     <key>LSMinimumSystemVersion</key>
-    <string>15.0</string>
+    <string>${MIN_MACOS}</string>
     <key>LSUIElement</key>
     <true/>
     <key>NSHumanReadableCopyright</key>
-    <string>Copyright © 2026 Pearl AI. Zero telemetry, Apache 2.0 / MIT.</string>
+    <string>Copyright © 2026 Pearl AI. Zero telemetry. Licensed under Apache-2.0.</string>
     <key>NSMicrophoneUsageDescription</key>
     <string>Pearl requires microphone access for low-latency push-to-talk voice interaction.</string>
     <key>NSSpeechRecognitionUsageDescription</key>
     <string>Pearl requires Speech Recognition to understand voice commands on device.</string>
     <key>NSAppleEventsUsageDescription</key>
     <string>Pearl requires Apple Events authorization to automate desktop applications safely.</string>
-    <key>SUFeedURL</key>
-    <string>https://raw.githubusercontent.com/rossonerian/Pearl/main/appcast.xml</string>
-    <key>SUPublicEDKey</key>
-    <string>c2hhMjU2X2VkMjU1MTlfcHVibGljX2tleV9wbGFjZWhvbGRlcl9wZWFybHYyCg==</string>
-    <key>SUEnableSystemProfiling</key>
-    <false/>
-    <key>SUAutomaticallyChecksForUpdates</key>
-    <true/>
+    <key>NSCalendarsUsageDescription</key>
+    <string>Pearl reads and creates calendar events when you ask it to manage your schedule.</string>
+    <key>NSCalendarsFullAccessUsageDescription</key>
+    <string>Pearl reads and creates calendar events when you ask it to manage your schedule.</string>
+    <key>NSRemindersUsageDescription</key>
+    <string>Pearl reads and creates reminders when you ask it to manage your tasks.</string>
+    <key>NSRemindersFullAccessUsageDescription</key>
+    <string>Pearl reads and creates reminders when you ask it to manage your tasks.</string>
+    <key>NSServices</key>
+    <array>
+        <dict>
+            <key>NSMenuItem</key>
+            <dict>
+                <key>default</key>
+                <string>Ask Pearl</string>
+            </dict>
+            <key>NSMessage</key>
+            <string>askPearl</string>
+            <key>NSPortName</key>
+            <string>${APP_NAME}</string>
+            <key>NSSendTypes</key>
+            <array>
+                <string>public.file-url</string>
+                <string>NSFilenamesPboardType</string>
+                <string>public.plain-text</string>
+            </array>
+        </dict>
+        <dict>
+            <key>NSMenuItem</key>
+            <dict>
+                <key>default</key>
+                <string>Summarize with Pearl</string>
+            </dict>
+            <key>NSMessage</key>
+            <string>summarizeWithPearl</string>
+            <key>NSPortName</key>
+            <string>${APP_NAME}</string>
+            <key>NSSendTypes</key>
+            <array>
+                <string>public.file-url</string>
+                <string>NSFilenamesPboardType</string>
+                <string>public.plain-text</string>
+            </array>
+        </dict>
+    </array>
 </dict>
 </plist>
 EOF
@@ -205,15 +270,35 @@ echo "→ Verifying bundle code signature..."
 codesign --verify --deep --strict --verbose=2 "${APP_PATH}"
 
 echo "=============================================================================="
-echo " Gatekeeper Assessment (spctl)"
+echo " Gatekeeper Pre-Check (spctl, informational)"
 echo "=============================================================================="
-if [[ "${ADHOC}" == "true" ]]; then
-    echo "→ Ad-hoc build: running spctl verification (may report rejected without Developer ID):"
-    spctl -a -vv "${APP_PATH}" 2>&1 || true
-else
-    echo "→ Validating Developer ID signature with Gatekeeper:"
-    spctl -a -vv "${APP_PATH}"
-    echo "✓ Gatekeeper assessment passed!"
+# Before notarization a Developer ID build is expected to be rejected
+# ("Unnotarized Developer ID"), and ad-hoc builds always are. Report only.
+spctl -a -vv -t exec "${APP_PATH}" 2>&1 || echo "→ Gatekeeper rejected the pre-notarization build (expected until notarized)."
+
+NOTARIZE=false
+if [[ -n "${NOTARY_PROFILE}" && "${ADHOC}" == "false" ]]; then
+    NOTARIZE=true
+fi
+
+if [[ "${NOTARIZE}" == "true" ]]; then
+    echo "=============================================================================="
+    echo " Notarizing & Stapling the .app (before packaging)"
+    echo "=============================================================================="
+    NOTARY_SUBMIT_ZIP="${DIST_DIR}/${APP_NAME}-notary-submit.zip"
+    ditto -c -k --keepParent "${APP_PATH}" "${NOTARY_SUBMIT_ZIP}"
+
+    echo "→ Submitting ${APP_NAME}.app to Apple Notary Service..."
+    xcrun notarytool submit "${NOTARY_SUBMIT_ZIP}" --keychain-profile "${NOTARY_PROFILE}" --wait
+    rm -f "${NOTARY_SUBMIT_ZIP}"
+
+    echo "→ Stapling ticket to ${APP_NAME}.app..."
+    xcrun stapler staple "${APP_PATH}"
+    xcrun stapler validate "${APP_PATH}"
+
+    echo "→ Gatekeeper assessment after notarization and stapling:"
+    spctl -a -vv -t exec "${APP_PATH}"
+    echo "✓ App notarization & stapling complete!"
 fi
 
 echo "=============================================================================="
@@ -239,31 +324,24 @@ if [[ "${PACKAGE_FORMAT}" == "zip" || "${PACKAGE_FORMAT}" == "both" ]]; then
 fi
 
 echo "=============================================================================="
-echo " Apple Notarization & Stapling"
+echo " Notarizing & Stapling the DMG"
 echo "=============================================================================="
-if [[ -n "${NOTARY_PROFILE}" && "${ADHOC}" == "false" ]]; then
-    TARGET_PACKAGE="${DMG_PATH}"
-    if [[ ! -f "${TARGET_PACKAGE}" ]]; then
-        TARGET_PACKAGE="${ZIP_PATH}"
-    fi
-
-    echo "→ Submitting ${TARGET_PACKAGE} to Apple Notary Service..."
-    xcrun notarytool submit "${TARGET_PACKAGE}" --keychain-profile "${NOTARY_PROFILE}" --wait
-    
-    echo "→ Stapling ticket to bundle..."
-    xcrun stapler staple "${APP_PATH}"
-    
+if [[ "${NOTARIZE}" == "true" ]]; then
     if [[ -f "${DMG_PATH}" ]]; then
+        echo "→ Submitting ${DMG_PATH} to Apple Notary Service..."
+        xcrun notarytool submit "${DMG_PATH}" --keychain-profile "${NOTARY_PROFILE}" --wait
+
         echo "→ Stapling ticket to DMG..."
         xcrun stapler staple "${DMG_PATH}"
+        xcrun stapler validate "${DMG_PATH}"
+        echo "✓ DMG notarization & stapling complete!"
+    else
+        echo "Notice: No DMG was requested (--zip); the notarized, stapled .app is packaged in the ZIP."
     fi
-    
-    echo "→ Final Gatekeeper verification after stapling:"
-    spctl -a -vv -t install "${APP_PATH}"
-    echo "✓ Notarization & stapling complete!"
 else
-    echo "Notice: Skipping notarization (no --notary-profile provided or --adhoc specified)."
-    echo "To notarize, supply credentials via --notary-profile <KEYCHAIN_PROFILE>"
+    echo "WARNING: Skipping notarization (no --notary-profile provided or --adhoc specified)."
+    echo "WARNING: Artifacts are NOT notarized and will be blocked by Gatekeeper on other Macs."
+    echo "To notarize, supply credentials via --notary-profile <KEYCHAIN_PROFILE>."
 fi
 
 echo "=============================================================================="

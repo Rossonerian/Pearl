@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import BenchCore
 import PearlCore
 
 @main
@@ -8,8 +9,8 @@ struct M1VerificationRunner {
         signal(SIGPIPE, SIG_IGN)
         print("=== Milestone 1: Automated Exit Gate Verification ===")
         
-        let pearlBin = "/Users/rossonerian/Projects/Pearl/.build/debug/Pearl"
-        let cliBin = "/Users/rossonerian/Projects/Pearl/.build/debug/pearl-cli"
+        let pearlBin = PearlRepo.root.appendingPathComponent(".build/debug/Pearl").path
+        let cliBin = PearlRepo.root.appendingPathComponent(".build/debug/pearl-cli").path
         
         // 1. Launch Pearl Daemon
         print("1. Launching Pearl App Daemon...")
@@ -172,7 +173,7 @@ struct M1VerificationRunner {
         for (i, val) in pingLatencies.enumerated() {
             csvLines.append("\(i + 1),ipc_socket_ping,\(String(format: "%.4f", val)),\(String(format: "%.4f", p50)),\(String(format: "%.4f", p95)),\(String(format: "%.4f", p99))")
         }
-        let outDir = URL(fileURLWithPath: "/Users/rossonerian/Projects/Pearl/Bench/results")
+        let outDir = PearlRepo.root.appendingPathComponent("Bench/results")
         let outURL = outDir.appendingPathComponent("m1_exit_gate.csv")
         try? csvLines.joined(separator: "\n").write(to: outURL, atomically: true, encoding: .utf8)
         print("Saved M1 benchmark CSV to: \(outURL.path)")

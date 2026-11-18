@@ -118,16 +118,24 @@ final class ToolExecutionTests: XCTestCase {
         let tool = GitStatusTool()
         let context = ToolExecutionContext(trustState: .trusted)
         
+        // Repo root derived from this source file: Tests/PearlToolsTests/<file> -> repo root.
+        let repoRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
         let candidates = [
-            "/Users/rossonerian/Projects/Pearl-worktrees/test-v3-quality-suite",
-            FileManager.default.homeDirectoryForCurrentUser.path + "/Projects/Pearl",
+            repoRoot.path,
             FileManager.default.currentDirectoryPath
         ]
-        let validPath = candidates.first { FileManager.default.fileExists(atPath: $0 + "/.git") } ?? FileManager.default.currentDirectoryPath
+        let validPath = candidates.first { FileManager.default.fileExists(atPath: $0 + "/.git") }
+        try XCTSkipIf(validPath == nil, "No git checkout available for GitStatusTool test")
         
-        let result = try await tool.execute(args: ["path": validPath], context: context)
-        XCTAssertTrue(result.success)
-        XCTAssertTrue(result.message.lowercased().contains("branch") || result.message.lowercased().contains("git"))
+        let result = try await tool.execute(args: ["path": validPath!], context: context)
+        XCTAssertTrue(result.success, result.message)
+        XCTAssertTrue(
+            result.message.hasPrefix("Git working tree is clean on branch ") || result.message.hasPrefix("Branch "),
+            "Unexpected git status message: \(result.message)"
+        )
     }
     
     func testGitStatusToolOnInvalidPathReturnsFailure() async throws {

@@ -47,7 +47,7 @@ Simon Willison's "Lethal Trifecta" defines the catastrophic convergence that ena
 
 1. **Context Taint Tracking**: Any datum loaded from Mail, Web, Safari tabs, external git repositories, or third-party MCP servers enters context tagged with `TrustLevel.untrusted`.
 2. **Mandatory Confirmation on Taint**: While tainted data exists in active conversation memory, the Policy Engine suspends autonomous T3+ execution. All side-effecting actions (sending messages, network calls, modifying files outside sandbox, shell commands) require explicit modal confirmation displaying the exact payload.
-3. **Network Quarantine**: The local resident engine has zero arbitrary HTTP client for tools. External network requests are restricted to the configured frontier model endpoint (TLS pinned to provider domain) and opt-in Sparkle appcasts.
+3. **Network Quarantine**: The local resident engine has zero arbitrary HTTP client for tools. External network requests are restricted to the configured frontier model endpoint (TLS pinned to provider domain) and user-initiated model weight downloads (MLX).
 
 ---
 

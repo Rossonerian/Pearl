@@ -1,4 +1,7 @@
 import Foundation
+import os
+
+private let pipelineLatencyLog = Logger(subsystem: "ai.pearl", category: "latency")
 
 /// Origin indicator defining how the request entered the Pearl system.
 public enum RequestOrigin: String, Sendable, Codable {
@@ -155,22 +158,52 @@ public final class AssistantPipeline: @unchecked Sendable {
     }
     
     public func process(request: AssistantRequest) async -> AssistantResponse {
+        await runTurn(request: request, onPartial: nil)
+    }
+
+    /// Same as `process(request:)`, but for conversational answers `onPartial` receives the accumulated
+    /// text as the on-device model generates it. Tool, skill and built-in paths return without partial output.
+    public func processStreaming(
+        request: AssistantRequest,
+        onPartial: @escaping @Sendable (String) -> Void
+    ) async -> AssistantResponse {
+        await runTurn(request: request, onPartial: onPartial)
+    }
+
+    /// Warms the on-device model so the first turn after launch or HUD open is faster. Non-blocking.
+    public func prewarm() {
+        fallbackChain.appleFM.prewarm()
+    }
+
+    private func runTurn(request: AssistantRequest, onPartial: (@Sendable (String) -> Void)?) async -> AssistantResponse {
         var timebaseInfo = mach_timebase_info()
         mach_timebase_info(&timebaseInfo)
         let startTime = mach_continuous_time()
-        
+
         func elapsedMs() -> Double {
             let now = mach_continuous_time()
             return Double(now - startTime) * Double(timebaseInfo.numer) / Double(timebaseInfo.denom) / 1_000_000.0
         }
-        
-        let response = await processCore(request: request, elapsedMs: elapsedMs)
+
+        let response = await processCore(request: request, elapsedMs: elapsedMs, onPartial: onPartial)
         PerformanceMonitor.shared.record(operation: "pipeline.process", durationMs: response.latencyMs)
+        pipelineLatencyLog.info("turn total=\(Int(response.latencyMs), privacy: .public)ms origin=\(request.origin.rawValue, privacy: .public) provider=\(response.badge.provider, privacy: .public)")
         return response
     }
-    
-    private func processCore(request: AssistantRequest, elapsedMs: () -> Double) async -> AssistantResponse {
-        
+
+    private func processCore(
+        request: AssistantRequest,
+        elapsedMs: () -> Double,
+        onPartial: (@Sendable (String) -> Void)? = nil
+    ) async -> AssistantResponse {
+        // Per-stage timing for the latency log (durations are since the previous mark).
+        var stageStart = 0.0
+        func mark(_ stage: String) {
+            let now = elapsedMs()
+            pipelineLatencyLog.info("stage=\(stage, privacy: .public) ms=\(Int(now - stageStart), privacy: .public)")
+            stageStart = now
+        }
+
         // 1 & 2. Validate input
         let trimmed = request.utterance.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
@@ -614,30 +647,37 @@ public final class AssistantPipeline: @unchecked Sendable {
             )
         }
         
+        mark("routing")
+
         // 7. Dynamic Context Assembly & Memory Retrieval
         var memorySection: String? = nil
         if let provider = memoryProvider {
             memorySection = try? await provider.assembleContext(query: effectiveUtterance)
         }
+        mark("memory")
         
-        var systemSections: [String] = [PersonaEngine.shared.systemPromptPrefix()]
-        if let arch = activeArchetype {
-            systemSections.append("[Specialist Mode: \(arch.displayName)]\n\(arch.systemDirective)")
-        }
-        if let mem = memorySection, !mem.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            systemSections.append(mem)
-        }
-        
+        // Retrieved memories change every turn, so they travel as per-turn context, not in the stable instructions.
+        let systemPrompt = Self.assembleSystemPrompt(
+            persona: PersonaEngine.shared.systemPromptPrefix(),
+            specialistName: activeArchetype?.displayName,
+            specialistDirective: activeArchetype?.systemDirective
+        )
+        let turnContext = Self.assembleTurnContext(memorySection: memorySection, utterance: effectiveUtterance)
+
         let boundedHistory = await sessionManager.getBoundedHistory(sessionID: request.sessionID)
         let modelContext = ModelExecutionContext(
-            systemPrompt: systemSections.joined(separator: "\n\n"),
+            systemPrompt: systemPrompt,
             trustState: effectiveTrust,
             forceEscalation: request.forceEscalation,
-            conversationHistory: boundedHistory
+            conversationHistory: boundedHistory,
+            sessionID: request.sessionID,
+            onPartial: onPartial,
+            turnContext: turnContext
         )
-        
+
         // 8. Fallback Route: Model Inference with ModelToolExecutor
         let modelRes = await fallbackChain.process(utterance: effectiveUtterance, context: modelContext)
+        mark("model")
         
         // 9 & 10 & 11. Execute Model-Generated Tool Calls if present
         if !modelRes.toolCalls.isEmpty {
@@ -725,6 +765,7 @@ public final class AssistantPipeline: @unchecked Sendable {
                 context: toolContext
             )
             
+            mark("tools")
             let finalMessage = summary.synthesizedMessage.isEmpty ? modelRes.content : summary.synthesizedMessage
             let duration = elapsedMs()
             let toolRecords = summary.results.enumerated().map { (idx, res) in
@@ -925,7 +966,9 @@ public final class AssistantPipeline: @unchecked Sendable {
         KillSwitch.shared.reset()
         var planSteps: [PlanStep] = []
         for (idx, stepDef) in skill.steps.enumerated() {
-            if let intent = router.resolve(utterance: stepDef.utterance) {
+            // local_time is answered directly on the single-turn path (LocalTimeAnswer) and is not a
+            // registered tool, so it cannot be executed as a plan step. Skip it instead of failing the plan.
+            if let intent = router.resolve(utterance: stepDef.utterance), intent.toolName != "local_time" {
                 let reversible = lookupTool(named: intent.toolName)?.isReversible ?? false
                 planSteps.append(PlanStep(
                     index: idx,
@@ -1038,6 +1081,14 @@ public final class AssistantPipeline: @unchecked Sendable {
                 success: true,
                 needsClarification: true
             )
+        case "local_time":
+            let reply = LocalTimeAnswer.reply(arguments: intent.arguments)
+            return finalizeResponse(
+                text: reply,
+                request: request,
+                badge: HUDTurnBadge(label: "time", provider: "Deterministic", modelID: "system-clock", isLocal: true),
+                latencyMs: elapsedMs()
+            )
         case "set_persona":
             let rawMode = (intent.arguments["mode"] ?? "executive").lowercased()
             let mode = PersonaMode(rawValue: rawMode) ?? .executive
@@ -1122,6 +1173,54 @@ public final class AssistantPipeline: @unchecked Sendable {
         return finalizeResponse(text: msg, request: request, badge: badge, latencyMs: elapsedMs())
     }
     
+    /// Stable per-session instructions: persona, optional specialist directive, then the chat rules.
+    static func assembleSystemPrompt(persona: String, specialistName: String?, specialistDirective: String?) -> String {
+        var sections = [persona]
+        if let specialistName, let specialistDirective {
+            sections.append("[Specialist Mode: \(specialistName)]\n\(specialistDirective)")
+        }
+        sections.append(PersonaEngine.chatRules)
+        return sections.joined(separator: "\n\n")
+    }
+
+    /// Device-state vocabulary. Memory lines that mention it are dropped unless the utterance is about the device.
+    static let deviceStateCues: Set<String> = [
+        "volume", "mute", "muted", "unmute", "audio", "speaker", "sound", "battery",
+        "brightness", "microphone", "voice"
+    ]
+
+    /// Words that ask for the current time or date. Only then is the local clock added to the turn.
+    static let clockCues: Set<String> = [
+        "time", "date", "today", "clock", "now", "tonight", "tomorrow", "day"
+    ]
+
+    static func wordSet(_ text: String) -> Set<String> {
+        Set(text.lowercased().split { !$0.isLetter }.map(String.init))
+    }
+
+    /// Per-turn context: capped memory with device-state lines removed for non-device turns, plus the
+    /// local time when the utterance asks for it. Returns nil when there is nothing to add.
+    static func assembleTurnContext(memorySection: String?, utterance: String, now: Date = Date()) -> String? {
+        let words = wordSet(utterance)
+        var parts: [String] = []
+
+        if let memorySection {
+            let deviceRelevant = !words.isDisjoint(with: deviceStateCues)
+            let kept = memorySection
+                .split(separator: "\n", omittingEmptySubsequences: false)
+                .filter { deviceRelevant || wordSet(String($0)).isDisjoint(with: deviceStateCues) }
+                .joined(separator: "\n")
+            let trimmed = kept.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty { parts.append(trimmed) }
+        }
+
+        if !words.isDisjoint(with: clockCues) {
+            parts.append("Current local time: \(now.formatted(date: .complete, time: .shortened)).")
+        }
+
+        return parts.isEmpty ? nil : parts.joined(separator: "\n\n")
+    }
+
     private func finalizeResponse(
         text: String,
         request: AssistantRequest,

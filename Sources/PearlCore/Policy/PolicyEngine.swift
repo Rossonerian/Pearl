@@ -87,6 +87,27 @@ public final class PolicyEngine: Sendable {
         
         switch decision {
         case .allowed:
+            // High-risk (T3+) actions must leave a durable audit record BEFORE they run. If that append
+            // fails, refuse the action rather than executing something unlogged.
+            if tool.tier >= .t3WorkspaceChanges {
+                // `pending` marks an attempt, not a failure: the outcome record follows once the tool returns.
+                let preLogged = await AuditLogger.shared.log(
+                    tool: tool.name,
+                    args: args,
+                    tier: tool.tier,
+                    trustState: context.trustState,
+                    success: false,
+                    outcome: "pending"
+                )
+                guard preLogged else {
+                    return ToolResult(
+                        success: false,
+                        message: "Audit log unavailable \u{2014} refusing high-risk action.",
+                        trust: context.trustState,
+                        errorCode: .permissionDenied
+                    )
+                }
+            }
             let result = try await tool.execute(args: args, context: context)
             
             // Audit log every execution
@@ -95,7 +116,8 @@ public final class PolicyEngine: Sendable {
                 args: args,
                 tier: tool.tier,
                 trustState: context.trustState,
-                success: result.success
+                success: result.success,
+                outcome: result.success ? "success" : "failure"
             )
             
             // If tool produced an undo action, register with UndoJournal
@@ -111,7 +133,8 @@ public final class PolicyEngine: Sendable {
                 args: args,
                 tier: tool.tier,
                 trustState: context.trustState,
-                success: false
+                success: false,
+                outcome: "confirmation_required"
             )
             return ToolResult(
                 success: false,
@@ -126,7 +149,8 @@ public final class PolicyEngine: Sendable {
                 args: args,
                 tier: tool.tier,
                 trustState: context.trustState,
-                success: false
+                success: false,
+                outcome: "denied"
             )
             return ToolResult(
                 success: false,

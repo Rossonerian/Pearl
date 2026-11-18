@@ -67,9 +67,19 @@ public final class ScreenReadTool: PearlTool {
                     trust: .untrusted
                 )
             } catch {
+                // SCStreamError.userDeclined (-3801) or a failed preflight means TCC denied capture.
+                let nsError = error as NSError
+                let isUserDeclined = nsError.domain == "com.apple.ScreenCaptureKit.SCStreamErrorDomain" && nsError.code == -3801
+                if isUserDeclined || !CGPreflightScreenCaptureAccess() {
+                    return ToolResult(
+                        success: false,
+                        message: "Screen Recording permission denied. Grant it in System Settings > Privacy & Security > Screen Recording.",
+                        trust: .untrusted
+                    )
+                }
                 return ToolResult(
                     success: false,
-                    message: "Screen Recording permission denied or display capture unavailable: \(error.localizedDescription)",
+                    message: "Screen capture failed: \(error.localizedDescription)",
                     trust: .untrusted
                 )
             }

@@ -50,7 +50,8 @@ public enum PearlStoragePaths: Sendable {
                 resolved = testDir
             }
         } else {
-            let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
+            let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+                ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support", isDirectory: true)
             resolved = appSupport.appendingPathComponent("Pearl", isDirectory: true)
         }
 

@@ -3,48 +3,74 @@ import AppKit
 /// Floating HUD Panel managing window geometry, animations, and interactive surfaces.
 ///
 /// Anchors directly below the physical notch / top screen edge (`screenMaxY - 6.0`).
-/// Manages smooth 60 Hz geometric expansion when presenting the compact text command bar,
-/// interactive tool confirmation banners, or the conversation history panel.
+/// The window size comes from `HUDView.desiredWindowSize`, which accounts for the stacked input bar,
+/// response card, and history panel, plus the transparent glow insets. Expansion animates at 60 Hz.
 public final class HUDPanel: NSPanel {
     public let hudView: HUDView
-    
-    // Geometry specifications (Precision Hardware Instrument V3.3)
-    private let standardWidth: CGFloat = 400.0
-    private let standardHeight: CGFloat = 48.0
-    private let confirmationWidth: CGFloat = 460.0
-    private let confirmationHeight: CGFloat = 56.0
-    private let textInputWidth: CGFloat = 420.0
-    private let textInputHeight: CGFloat = 40.0
-    private let expandedHistoryHeight: CGFloat = 310.0
-    private let expandedHistoryWidth: CGFloat = 420.0
-    
+
     // Auto-leave lifecycle
     private var autoLeaveWorkItem: DispatchWorkItem?
     private var appSwitchObserver: NSObjectProtocol?
+    private var appearanceObserver: NSObjectProtocol?
     private var lastAnnouncedText: String = ""
-    
+
+    // Click-through: the transparent glow inset is ignored by the mouse unless the cursor is over an interactive surface.
+    private var mouseMovedLocalMonitor: Any?
+    private var mouseMovedGlobalMonitor: Any?
+
     public var onTextInputOpened: (() -> Void)?
-    
+
+    /// When false (default), live speech partials are not shown in the capsule; it reads "Listening...".
+    public var showUserTranscript: Bool {
+        get { hudView.showUserTranscript }
+        set { hudView.showUserTranscript = newValue }
+    }
+
     public override var canBecomeKey: Bool { true }
     public override var canBecomeMain: Bool { false }
-    
+
+    /// Computes the window rect for the given window size, anchored according to `PearlAppearance.hudPosition`.
+    /// `insets` are the transparent glow insets. Top-anchored windows rise by the top inset so the capsule's
+    /// top edge stays 6 pt below the screen top; the inset above it is transparent and click-through.
+    private static func anchoredRect(size: NSSize, insets: NSEdgeInsets) -> NSRect {
+        let screen = NSScreen.main?.visibleFrame ?? NSScreen.main?.frame ?? NSRect(x: 0, y: 0, width: 1470, height: 956)
+        let margin: CGFloat = 16.0
+        let topY = screen.maxY - 6.0 - size.height + insets.top
+        let x: CGFloat
+        let y: CGFloat
+        switch PearlAppearance.shared.hudPosition {
+        case .notch:
+            x = screen.origin.x + (screen.width - size.width) / 2.0
+            y = topY
+        case .topLeft:
+            x = screen.minX + margin - insets.left
+            y = topY
+        case .topRight:
+            x = screen.maxX - margin + insets.right - size.width
+            y = topY
+        case .bottomCenter:
+            x = screen.origin.x + (screen.width - size.width) / 2.0
+            y = screen.minY + margin - insets.bottom
+        }
+        return NSRect(x: x, y: y, width: size.width, height: size.height)
+    }
+
     public init() {
-        let screenRect = NSScreen.main?.visibleFrame ?? NSScreen.main?.frame ?? NSRect(x: 0, y: 0, width: 1470, height: 956)
-        let pillX = screenRect.origin.x + (screenRect.width - standardWidth) / 2.0
-        let pillY = screenRect.maxY - standardHeight - 6.0
-        
-        let rect = NSRect(x: pillX, y: pillY, width: standardWidth, height: standardHeight)
-        
-        self.hudView = HUDView(frame: NSRect(x: 0, y: 0, width: standardWidth, height: standardHeight))
-        self.hudView.autoresizingMask = [.width, .height]
-        
+        let view = HUDView(frame: .zero)
+        let size = view.desiredWindowSize
+        view.frame = NSRect(origin: .zero, size: size)
+        view.autoresizingMask = [.width, .height]
+        self.hudView = view
+
+        let rect = Self.anchoredRect(size: size, insets: view.glowInsets)
+
         super.init(
             contentRect: rect,
             styleMask: [.nonactivatingPanel, .fullSizeContentView, .borderless],
             backing: .buffered,
             defer: false
         )
-        
+
         self.isOpaque = false
         self.backgroundColor = .clear
         self.level = .statusBar
@@ -52,15 +78,25 @@ public final class HUDPanel: NSPanel {
         self.hasShadow = true
         self.hidesOnDeactivate = false
         self.contentView = hudView
-        
+
         setupCallbacks()
+
+        appearanceObserver = NotificationCenter.default.addObserver(
+            forName: .pearlAppearanceChanged,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.syncWindowFrameToState(animated: true)
+            }
+        }
     }
-    
+
     private func setupCallbacks() {
         hudView.onDismissRequested = { [weak self] in
             self?.hidePill()
         }
-        
+
         hudView.onToggleHistoryRequested = { [weak self] in
             guard let self = self else { return }
             if self.hudView.isHistoryExpanded {
@@ -68,7 +104,7 @@ public final class HUDPanel: NSPanel {
             }
             self.syncWindowFrameToState(animated: true)
         }
-        
+
         hudView.onToggleTextInputRequested = { [weak self] in
             guard let self = self else { return }
             if self.hudView.isTextInputExpanded {
@@ -83,76 +119,133 @@ public final class HUDPanel: NSPanel {
                 self.syncWindowFrameToState(animated: true)
             }
         }
-        
+
         hudView.onConfirmationResolved = { [weak self] in
             self?.syncWindowFrameToState(animated: true)
         }
     }
-    
+
     // MARK: - Frame Synchronization
-    
+
     public func syncWindowFrameToState(animated: Bool = true) {
-        let screenRect = NSScreen.main?.visibleFrame ?? NSScreen.main?.frame ?? NSRect(x: 0, y: 0, width: 1470, height: 956)
-        let topY = screenRect.maxY - 6.0
-        
-        var targetWidth: CGFloat = standardWidth
-        var targetHeight: CGFloat = standardHeight
-        
-        if hudView.isConfirmationActive {
-            targetWidth = confirmationWidth
-            targetHeight = hudView.isHistoryExpanded ? (expandedHistoryHeight + 10.0) : confirmationHeight
-        } else if hudView.isTextInputExpanded && hudView.isHistoryExpanded {
-            targetWidth = textInputWidth
-            targetHeight = expandedHistoryHeight + textInputHeight + 6.0
-        } else if hudView.isTextInputExpanded {
-            targetWidth = textInputWidth
-            targetHeight = standardHeight + 6.0 + textInputHeight
-        } else if hudView.isHistoryExpanded {
-            targetWidth = expandedHistoryWidth
-            targetHeight = expandedHistoryHeight
-        }
-        
-        let targetX = screenRect.origin.x + (screenRect.width - targetWidth) / 2.0
-        let targetY = topY - targetHeight
-        let targetRect = NSRect(x: targetX, y: targetY, width: targetWidth, height: targetHeight)
-        
+        let size = hudView.desiredWindowSize
+        let targetRect = Self.anchoredRect(size: size, insets: hudView.glowInsets)
+        let viewFrame = NSRect(origin: .zero, size: size)
+
         let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         if !animated || reduceMotion {
             setFrame(targetRect, display: true, animate: false)
-            hudView.frame = NSRect(x: 0, y: 0, width: targetWidth, height: targetHeight)
+            hudView.frame = viewFrame
             hudView.layout()
         } else {
             NSAnimationContext.runAnimationGroup { context in
-                // 60 Hz display refresh cadence interpolation (approx 180ms)
-                context.duration = 0.18
+                // Duration follows PearlAppearance.animationSpeed (0.12 / 0.18 / 0.28 s)
+                context.duration = PearlAppearance.shared.animationDuration
                 context.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
                 self.animator().setFrame(targetRect, display: true)
-                self.hudView.animator().frame = NSRect(x: 0, y: 0, width: targetWidth, height: targetHeight)
+                self.hudView.animator().frame = viewFrame
             } completionHandler: { [weak self] in
                 self?.hudView.layout()
+                self?.refreshClickThrough()
+            }
+        }
+        refreshClickThrough()
+    }
+
+    // MARK: - Click-Through Outside Interactive Surfaces
+
+    /// Window-coordinate rects of everything the user can interact with: the capsule (which hosts the
+    /// confirmation banner) plus any visible input bar, response card, or history panel.
+    private func interactiveWindowRects() -> [NSRect] {
+        var surfaces: [NSView] = [hudView.capsuleSurface]
+        if !hudView.inputSurface.isHidden { surfaces.append(hudView.inputSurface) }
+        if !hudView.responseSurface.isHidden { surfaces.append(hudView.responseSurface) }
+        if !hudView.historySurface.isHidden { surfaces.append(hudView.historySurface) }
+        return surfaces.map { $0.convert($0.bounds, to: nil) }
+    }
+
+    /// Sets `ignoresMouseEvents` from the cursor position: false over an interactive surface, true elsewhere.
+    private func updateClickThrough() {
+        guard isVisible else {
+            ignoresMouseEvents = true
+            return
+        }
+        let mouse = NSEvent.mouseLocation
+        let origin = frame.origin
+        let overInteractive = interactiveWindowRects().contains { rect in
+            rect.offsetBy(dx: origin.x, dy: origin.y).insetBy(dx: -1, dy: -1).contains(mouse)
+        }
+        ignoresMouseEvents = !overInteractive
+    }
+
+    /// Starts tracking the pointer while visible and re-evaluates click-through. Stops tracking when hidden.
+    private func refreshClickThrough() {
+        guard isVisible else {
+            stopPointerTracking()
+            return
+        }
+        startPointerTracking()
+        updateClickThrough()
+    }
+
+    private func startPointerTracking() {
+        guard mouseMovedLocalMonitor == nil, mouseMovedGlobalMonitor == nil else { return }
+        mouseMovedLocalMonitor = NSEvent.addLocalMonitorForEvents(matching: .mouseMoved) { [weak self] event in
+            MainActor.assumeIsolated {
+                self?.updateClickThrough()
+            }
+            return event
+        }
+        mouseMovedGlobalMonitor = NSEvent.addGlobalMonitorForEvents(matching: .mouseMoved) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.updateClickThrough()
             }
         }
     }
-    
+
+    private func stopPointerTracking() {
+        if let monitor = mouseMovedLocalMonitor {
+            NSEvent.removeMonitor(monitor)
+            mouseMovedLocalMonitor = nil
+        }
+        if let monitor = mouseMovedGlobalMonitor {
+            NSEvent.removeMonitor(monitor)
+            mouseMovedGlobalMonitor = nil
+        }
+        ignoresMouseEvents = true
+    }
+
     // MARK: - Presentation Controls
-    
+
+    /// Shows the answer while it streams in. Keeps the voice phase at speaking, re-sizes without animation
+    /// (called up to ~20 Hz) and does not re-announce each update.
+    public func showStreamingResponse(_ text: String) {
+        guard !hudView.isConfirmationActive else { return }
+        hudView.presentStatus(text, phase: .speaking)
+        syncWindowFrameToState(animated: false)
+        if !isVisible {
+            orderFront(nil)
+        }
+        refreshClickThrough()
+        CATransaction.flush()
+    }
+
+    /// Shows a status line or response. The voice phase is inferred from the text ("Listening..." listens,
+    /// "Thinking..." with `thinking: true` thinks, idle lines stay idle, anything else is a spoken response).
     public func showPill(text: String = "Pearl standing by", thinking: Bool = false, tierBadge: String? = nil, isLocal: Bool = true) {
         if hudView.isConfirmationActive {
             hudView.dismissToolConfirmation()
         }
-        hudView.setStatusText(text)
         hudView.setTierBadge(tierBadge ?? "", isLocal: isLocal)
-        if thinking {
-            hudView.startThinkingAnimation()
-        } else {
-            hudView.stopAnimation()
-        }
+        let phase: VoicePhase = thinking ? .thinking : VoicePhase.inferred(from: text)
+        hudView.presentStatus(text, phase: phase)
         syncWindowFrameToState(animated: false)
         orderFront(nil)
+        refreshClickThrough()
         CATransaction.flush()
         announceVoiceOver(text)
     }
-    
+
     public func hidePill() {
         cancelAutoLeave()
         hudView.stopAnimation()
@@ -161,10 +254,33 @@ public final class HUDPanel: NSPanel {
         hudView.dismissToolConfirmation()
         syncWindowFrameToState(animated: false)
         orderOut(nil)
+        stopPointerTracking()
         CATransaction.flush()
         lastAnnouncedText = ""
     }
-    
+
+    // MARK: - Voice Visuals
+
+    /// Sets the voice phase (`idle`, `listening`, `thinking`, `speaking`). Safe to call from any thread.
+    nonisolated public func setVoicePhase(_ phase: VoicePhase) {
+        DispatchQueue.main.async { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.hudView.setVoicePhase(phase)
+                self.syncWindowFrameToState(animated: true)
+            }
+        }
+    }
+
+    /// Feeds an activity level (0...1) to the voice visuals. Smoothed internally. Safe to call from any thread.
+    nonisolated public func setVoiceLevel(_ level: Double) {
+        DispatchQueue.main.async { [weak self] in
+            MainActor.assumeIsolated {
+                self?.hudView.updateAudioLevel(CGFloat(level))
+            }
+        }
+    }
+
     public func setTextInputExpanded(_ expanded: Bool) {
         hudView.setTextInputExpanded(expanded)
         if expanded {
@@ -179,17 +295,17 @@ public final class HUDPanel: NSPanel {
             announceVoiceOver("Command input expanded")
         }
     }
-    
+
     public func toggleTextInput() {
         setTextInputExpanded(!hudView.isTextInputExpanded)
     }
-    
+
     // MARK: - Auto-Leave Lifecycle
-    
+
     /// Schedules automatic departure / dismissal of the HUD capsule after specified duration and/or app switch.
     public func scheduleAutoLeave(after seconds: TimeInterval, dismissOnAppSwitch: Bool) {
         cancelAutoLeave()
-        
+
         if dismissOnAppSwitch {
             appSwitchObserver = NSWorkspace.shared.notificationCenter.addObserver(
                 forName: NSWorkspace.didActivateApplicationNotification,
@@ -202,7 +318,7 @@ public final class HUDPanel: NSPanel {
                 }
             }
         }
-        
+
         if seconds > 0 {
             let workItem = DispatchWorkItem { [weak self] in
                 guard let self = self else { return }
@@ -214,24 +330,33 @@ public final class HUDPanel: NSPanel {
             DispatchQueue.main.asyncAfter(deadline: .now() + seconds, execute: workItem)
         }
     }
-    
+
     /// Cancels any scheduled auto-leave work item and unregisters the application activation observer.
     public func cancelAutoLeave() {
         autoLeaveWorkItem?.cancel()
         autoLeaveWorkItem = nil
-        
+
         if let observer = appSwitchObserver {
             NSWorkspace.shared.notificationCenter.removeObserver(observer)
             appSwitchObserver = nil
         }
     }
-    
+
     deinit {
         cancelAutoLeave()
+        if let observer = appearanceObserver {
+            NotificationCenter.default.removeObserver(observer)
+        }
+        if let monitor = mouseMovedLocalMonitor {
+            NSEvent.removeMonitor(monitor)
+        }
+        if let monitor = mouseMovedGlobalMonitor {
+            NSEvent.removeMonitor(monitor)
+        }
     }
-    
+
     // MARK: - Interactive Tool Confirmation
-    
+
     /// Presents an interactive prompt inside the HUD capsule for tool proposals requiring confirmation.
     public func showConfirmation(
         toolName: String,
@@ -251,17 +376,21 @@ public final class HUDPanel: NSPanel {
         syncWindowFrameToState(animated: true)
         orderFront(nil)
         makeKey()
+        refreshClickThrough()
         CATransaction.flush()
         announceVoiceOver("Confirmation required for \(toolName): \(prompt)")
     }
-    
+
+    /// True while a tool confirmation banner is on screen and awaiting Confirm or Cancel.
+    public var hasPendingConfirmation: Bool { hudView.isConfirmationActive }
+
     public func dismissConfirmation() {
         hudView.dismissToolConfirmation()
         syncWindowFrameToState(animated: true)
     }
-    
+
     // MARK: - Conversation History
-    
+
     public func toggleHistory() {
         hudView.toggleHistory()
         if hudView.isHistoryExpanded {
@@ -269,7 +398,7 @@ public final class HUDPanel: NSPanel {
         }
         syncWindowFrameToState(animated: true)
     }
-    
+
     public func setHistoryExpanded(_ expanded: Bool) {
         hudView.setHistoryExpanded(expanded)
         if expanded {
@@ -277,7 +406,7 @@ public final class HUDPanel: NSPanel {
         }
         syncWindowFrameToState(animated: true)
     }
-    
+
     public func recordTurn(
         userUtterance: String,
         assistantResponse: String,
@@ -296,13 +425,13 @@ public final class HUDPanel: NSPanel {
         )
         hudView.addTurnRecord(record)
     }
-    
+
     public var isPillVisible: Bool {
         return isVisible
     }
-    
+
     // MARK: - VoiceOver Support
-    
+
     private func announceVoiceOver(_ text: String) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, trimmed != lastAnnouncedText else { return }

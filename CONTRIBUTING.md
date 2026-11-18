@@ -16,7 +16,7 @@ Thank you for your interest in contributing to Pearl! Pearl is an ultra-low-late
 ## 2. Development Setup
 
 ### Prerequisites
-- macOS 15.0+ running on Apple Silicon (A-Series / M-Series).
+- macOS 26.0+ (Tahoe) running on Apple Silicon (A-Series / M-Series).
 - Xcode Command Line Tools (`xcode-select --install`).
 - Python 3.9+ (for benchmark aggregation scripts).
 

@@ -1,6 +1,11 @@
 import Foundation
 
-/// Sparkle 2 Configuration & Security Parameters for Pearl V2.
+// UNUSED: Sparkle is not linked (see Package.swift) and the update key below is a placeholder.
+// Nothing references this type. Updates are distributed via Homebrew:
+//   brew upgrade --cask pearl
+// Do not rely on these values; delete this file if Sparkle is not adopted.
+
+/// Sparkle 2 Configuration & Security Parameters for Pearl V2 (unused).
 /// Enforces EdDSA cryptographic signature verification and zero telemetry.
 public struct SparkleConfig: Sendable {
     /// EdDSA (ed25519) public key placeholder for verifying appcast signatures.

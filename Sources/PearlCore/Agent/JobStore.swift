@@ -101,11 +101,17 @@ public actor JobStore {
         return PearlStoragePaths.fileURL(named: "jobs.sqlite")
     }
     
+    /// Transient in-memory database, used only when the on-disk database cannot be opened.
+    /// Data written to it does not survive the process.
+    public static let inMemoryDatabaseURL = URL(string: "sqlite-memory:")!
+    
     public static let shared: JobStore = {
         do {
             return try JobStore()
         } catch {
-            fatalError("Failed to initialize default JobStore: \(error)")
+            NSLog("[JobStore] ERROR: failed to open %@ (%@). Falling back to an in-memory database for this session.", JobStore.defaultDatabaseURL.path, "\(error)")
+            // Opening ':memory:' does not touch the filesystem; failure here means SQLite itself is unusable.
+            return try! JobStore(databaseURL: JobStore.inMemoryDatabaseURL)
         }
     }()
     
@@ -117,19 +123,23 @@ public actor JobStore {
     public init(databaseURL: URL? = nil) throws {
         let url = databaseURL ?? Self.defaultDatabaseURL
         self.databaseURL = url
+        let isInMemory = url.scheme == "sqlite-memory"
+        let sqlitePath = isInMemory ? ":memory:" : url.path
         
-        let dir = url.deletingLastPathComponent()
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [
-            .posixPermissions: 0o700
-        ])
+        if !isInMemory {
+            let dir = url.deletingLastPathComponent()
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [
+                .posixPermissions: 0o700
+            ])
+        }
         
         var dbPointer: OpaquePointer?
         let flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX
-        let rc = sqlite3_open_v2(url.path, &dbPointer, flags, nil)
+        let rc = sqlite3_open_v2(sqlitePath, &dbPointer, flags, nil)
         guard rc == SQLITE_OK, let db = dbPointer else {
             let errMsg = dbPointer != nil ? String(cString: sqlite3_errmsg(dbPointer)) : "Unknown"
             if let dbPointer = dbPointer { sqlite3_close_v2(dbPointer) }
-            throw JobStoreError.databaseOpenFailed("Failed to open SQLite database at \(url.path): \(errMsg)")
+            throw JobStoreError.databaseOpenFailed("Failed to open SQLite database at \(sqlitePath): \(errMsg)")
         }
         
         // WAL mode, high-performance concurrency pragmas

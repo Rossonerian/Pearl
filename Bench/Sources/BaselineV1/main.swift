@@ -1,4 +1,5 @@
 import Foundation
+import BenchCore
 
 @main
 struct BaselineV1Fast {
@@ -21,7 +22,7 @@ struct BaselineV1Fast {
             let start = mach_continuous_time()
             let task = Process()
             task.executableURL = URL(fileURLWithPath: "/bin/bash")
-            task.arguments = ["/Users/rossonerian/Projects/Pearl/legacy/bin/pearl", "-q", "battery"]
+            task.arguments = [PearlRepo.root.appendingPathComponent("legacy/bin/pearl").path, "-q", "battery"]
             task.standardOutput = Pipe()
             task.standardError = Pipe()
             try? task.run()
@@ -47,7 +48,7 @@ struct BaselineV1Fast {
             let start = mach_continuous_time()
             let task = Process()
             task.executableURL = URL(fileURLWithPath: "/bin/bash")
-            task.arguments = ["/Users/rossonerian/Projects/Pearl/legacy/bin/pearl-telemetry"]
+            task.arguments = [PearlRepo.root.appendingPathComponent("legacy/bin/pearl-telemetry").path]
             task.standardOutput = Pipe()
             task.standardError = Pipe()
             try? task.run()
@@ -66,7 +67,7 @@ struct BaselineV1Fast {
             csvLines.append("\(i + 1),\(String(format: "%.3f", fastPathLatencies[i])),\(telVal)")
         }
         
-        let outDir = URL(fileURLWithPath: "/Users/rossonerian/Projects/Pearl/Bench/results")
+        let outDir = PearlRepo.root.appendingPathComponent("Bench/results")
         try? FileManager.default.createDirectory(at: outDir, withIntermediateDirectories: true)
         let outURL = outDir.appendingPathComponent("v1_baseline.csv")
         try? csvLines.joined(separator: "\n").write(to: outURL, atomically: true, encoding: .utf8)

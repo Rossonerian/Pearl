@@ -540,11 +540,12 @@ public final class CentralToolCatalog: @unchecked Sendable {
                 requiredTCC: [.screenRecording],
                 isReversible: false,
                 requiresConfirmation: false,
+                timeoutSeconds: 8.0,
                 nativeAssistantExposed: true,
                 cliExposed: true,
                 mcpExposed: false
             ),
-            
+
             // V3.2 Ultron Workflow Edition Tools (Explicitly mcpExposed: false to preserve 8-tool T0-T2 MCP invariant)
             ToolMetadata(
                 name: "propose_skill",

@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import BenchCore
 
 @main
 struct HUDShowBenchmark {
@@ -91,7 +92,7 @@ struct HUDShowBenchmark {
             csvLines.append("\(i + 1),hud_panel_show,\(String(format: "%.4f", val)),\(String(format: "%.4f", p50)),\(String(format: "%.4f", p95)),\(String(format: "%.4f", p99))")
         }
         
-        let outDir = URL(fileURLWithPath: "/Users/rossonerian/Projects/Pearl/Bench/results")
+        let outDir = PearlRepo.root.appendingPathComponent("Bench/results")
         try? FileManager.default.createDirectory(at: outDir, withIntermediateDirectories: true)
         let outURL = outDir.appendingPathComponent("spike4_hud_show.csv")
         try? csvLines.joined(separator: "\n").write(to: outURL, atomically: true, encoding: .utf8)

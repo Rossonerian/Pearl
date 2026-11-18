@@ -15,7 +15,7 @@ Pearl's formal security architecture and threat analysis are documented in detai
 2. **Seatbelt Sandbox Profiles**: Child processes run under OS-level Seatbelt sandbox containment (`sandbox_init` / `sandbox_exec`), denying writes to sensitive user directories even if an internal parser is bypassed.
 3. **In-Process Taint Tracking (`TaintTracker`)**: Any content originating from untrusted external sources (emails, downloaded files, web content, MCP payloads) is flagged as tainted. Tainted contexts strictly require explicit, out-of-band user confirmation before triggering external side effects.
 4. **Isolated Quarantined Reader**: Untrusted content is summarized by an isolated on-device model with **zero tools attached**, schema-constrained to <= 500 characters of factual extraction, stripping all potential prompt injection directives.
-5. **Tamper-Evident Hash Chain**: All security-sensitive actions and policy decisions are committed to an append-only, SHA-256 chained audit log (`~/.pearl/audit.jsonl`). Any deletion, reordering, or byte modification is detected by `pearl doctor --security`.
+5. **Tamper-Evident Hash Chain**: All security-sensitive actions and policy decisions are committed to an append-only, SHA-256 chained audit log (`~/Library/Application Support/Pearl/audit.log`). Any deletion, reordering, or byte modification is detected by `pearl doctor --security`.
 
 ---
 
@@ -33,7 +33,7 @@ If you discover a potential security vulnerability in Pearl (including prompt in
 ### Response Timelines
 - **Initial Acknowledgment**: Within 48 hours.
 - **Vulnerability Assessment & Triage**: Within 5 business days.
-- **Remediation & Patch Release**: Critical vulnerabilities are patched with high priority and distributed via an emergency Sparkle update.
+- **Remediation & Patch Release**: Critical vulnerabilities are patched with high priority and shipped as a new release and delivered via Homebrew (`brew upgrade --cask pearl`).
 
 ---
 
@@ -41,5 +41,5 @@ If you discover a potential security vulnerability in Pearl (including prompt in
 
 | Version | Supported | Security Updates |
 | :--- | :--- | :--- |
-| **2.0.x** | **Yes** | Active security patches and vulnerability updates |
-| 1.x (Legacy) | No | End of Life; users are strongly encouraged to upgrade to V2 |
+| **3.3.x** | **Yes** | Active security patches and vulnerability updates |
+| 3.2.x and earlier | No | Upgrade to 3.3.x (`brew upgrade --cask pearl`) |

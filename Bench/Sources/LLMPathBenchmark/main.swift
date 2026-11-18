@@ -392,7 +392,7 @@ struct LLMPathBenchmarkRunner {
         // ====================================================================
         // Save Results to CSV
         // ====================================================================
-        let resultsDir = URL(fileURLWithPath: "/Users/rossonerian/Projects/Pearl/Bench/results")
+        let resultsDir = PearlRepo.root.appendingPathComponent("Bench/results")
         try? FileManager.default.createDirectory(at: resultsDir, withIntermediateDirectories: true)
         let csvURL = resultsDir.appendingPathComponent("llm_path.csv")
         

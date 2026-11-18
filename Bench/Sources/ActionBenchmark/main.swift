@@ -2,6 +2,7 @@ import AppKit
 import AudioToolbox
 import CoreAudio
 import Foundation
+import BenchCore
 import IOKit.ps
 import PearlCore
 import PearlTools
@@ -115,7 +116,7 @@ struct ActionBenchmarkRunner {
         csvLines.append("frontmost_app,\(String(format: "%.3f", osaFrontP50)),N/A,\(String(format: "%.4f", natFrontP50)),\(String(format: "%.1f", osaFrontP50 / max(0.0001, natFrontP50)))")
         csvLines.append("battery_status,N/A,N/A,\(String(format: "%.4f", natBattP50)),N/A")
         
-        let outDir = URL(fileURLWithPath: "/Users/rossonerian/Projects/Pearl/Bench/results")
+        let outDir = PearlRepo.root.appendingPathComponent("Bench/results")
         let outURL = outDir.appendingPathComponent("action_comparison.csv")
         try? csvLines.joined(separator: "\n").write(to: outURL, atomically: true, encoding: .utf8)
         print("\nSaved action comparison CSV to: \(outURL.path)")

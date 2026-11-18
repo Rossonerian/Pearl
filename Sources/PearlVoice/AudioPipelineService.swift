@@ -20,7 +20,9 @@ public final class AudioPipelineService: NSObject, @unchecked Sendable {
     private var isEngineRunning: Bool = false
     private var isCaptureActive: Bool = false
     private var activeSpeechRequest: SFSpeechAudioBufferRecognitionRequest?
-    
+    /// Generic raw-buffer consumer (e.g. SpeechAnalyzer). Invoked on the audio thread; must copy or convert synchronously.
+    private var activeBufferConsumer: ((AVAudioPCMBuffer) -> Void)?
+
     private let targetSampleRate: Double = 16000.0
     private var formatConverter: AVAudioConverter?
     private var recordingFormat: AVAudioFormat?
@@ -119,7 +121,8 @@ public final class AudioPipelineService: NSObject, @unchecked Sendable {
     
     private func processIncomingBuffer(_ buffer: AVAudioPCMBuffer, inputFormat: AVAudioFormat) {
         // 1. Calculate RMS audio level for 60 Hz waveform HUD animation
-        if let channelData = buffer.floatChannelData?[0] {
+        if let channels = buffer.floatChannelData, buffer.format.channelCount > 0 {
+            let channelData = channels[0]
             let frameLength = Int(buffer.frameLength)
             if frameLength > 0 {
                 var sum: Float = 0
@@ -138,14 +141,16 @@ public final class AudioPipelineService: NSObject, @unchecked Sendable {
         // 2. Feed active Speech Recognition request directly with raw buffer
         lock.lock()
         let speechReq = self.activeSpeechRequest
+        let bufferConsumer = self.activeBufferConsumer
         let captureActive = self.isCaptureActive
         let converter = self.formatConverter
         let recFormat = self.recordingFormat
         lock.unlock()
-        
+
         if let speechReq = speechReq {
             speechReq.append(buffer)
         }
+        bufferConsumer?(buffer)
         
         // 3. Convert to 16kHz PCM Float for barge-in detection and capture subscribers
         guard captureActive || BargeInController.shared.onBargeInTriggered != nil || onAudioBufferReceived != nil else {
@@ -171,7 +176,8 @@ public final class AudioPipelineService: NSObject, @unchecked Sendable {
             return buffer
         }
         
-        if let floatData = convertedBuffer.floatChannelData?[0] {
+        if let channels = convertedBuffer.floatChannelData, convertedBuffer.format.channelCount > 0 {
+            let floatData = channels[0]
             let sampleCount = Int(convertedBuffer.frameLength)
             if sampleCount > 0 {
                 let floatArray = Array(UnsafeBufferPointer(start: floatData, count: sampleCount))
@@ -202,14 +208,51 @@ public final class AudioPipelineService: NSObject, @unchecked Sendable {
     public func detachSpeechRecognitionRequest() {
         lock.lock()
         defer { lock.unlock() }
-        
+
         self.activeSpeechRequest = nil
-        
-        // If capture is also inactive, enter standby to release hardware resources
-        if !isCaptureActive {
+
+        // If nothing else needs the engine, enter standby to release hardware resources
+        if !isCaptureActive && activeBufferConsumer == nil {
             tearDownEngineUnderLock()
             NSLog("[PearlVoice] Audio pipeline entered standby (recognition detached). Memory released.")
         }
+    }
+
+    /// Attaches a raw-buffer consumer (used by the SpeechAnalyzer engine) and starts the engine if needed.
+    /// The consumer runs on the audio thread and must copy/convert the buffer before returning.
+    public func attachBufferConsumer(_ consumer: @escaping (AVAudioPCMBuffer) -> Void) throws {
+        lock.lock()
+        defer { lock.unlock() }
+
+        self.activeBufferConsumer = consumer
+        if !isEngineRunning {
+            try setupAndStartEngineUnderLock()
+        }
+    }
+
+    public func detachBufferConsumer() {
+        lock.lock()
+        defer { lock.unlock() }
+
+        self.activeBufferConsumer = nil
+        if !isCaptureActive && activeSpeechRequest == nil {
+            tearDownEngineUnderLock()
+            NSLog("[PearlVoice] Audio pipeline entered standby (buffer consumer detached). Memory released.")
+        }
+    }
+
+    /// Normalized 0...1 level for a buffer (RMS on channel 0, same scaling as the HUD meter).
+    public static func normalizedLevel(of buffer: AVAudioPCMBuffer) -> Float {
+        guard let channels = buffer.floatChannelData, buffer.format.channelCount > 0 else { return 0 }
+        let frameLength = Int(buffer.frameLength)
+        guard frameLength > 0 else { return 0 }
+        let data = channels[0]
+        var sum: Float = 0
+        for i in 0..<frameLength {
+            sum += data[i] * data[i]
+        }
+        let rms = sqrt(sum / Float(frameLength))
+        return min(1.0, max(0.05, rms * 5.0))
     }
     
     // MARK: - Audio Capture Consumer Binding
@@ -229,9 +272,9 @@ public final class AudioPipelineService: NSObject, @unchecked Sendable {
         defer { lock.unlock() }
         
         self.isCaptureActive = false
-        
+
         // If speech recognition is also inactive, enter standby
-        if activeSpeechRequest == nil {
+        if activeSpeechRequest == nil && activeBufferConsumer == nil {
             tearDownEngineUnderLock()
             NSLog("[PearlVoice] Audio pipeline entered standby (capture stopped). Memory released.")
         }
@@ -246,6 +289,7 @@ public final class AudioPipelineService: NSObject, @unchecked Sendable {
         defer { lock.unlock() }
         
         activeSpeechRequest = nil
+        activeBufferConsumer = nil
         isCaptureActive = false
         tearDownEngineUnderLock()
         NSLog("[PearlVoice] Audio pipeline forced into standby. All audio hardware resources released.")

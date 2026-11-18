@@ -87,14 +87,25 @@ public struct ModelExecutionContext: Sendable {
     public let trustState: TrustLevel
     public let forceEscalation: Bool
     public let conversationHistory: [ConversationTurn]?
-    
+    /// Session identifier used by providers to reuse per-conversation model sessions (nil disables reuse).
+    public let sessionID: String?
+    /// Receives the accumulated text while a conversational answer streams (providers that support it).
+    public let onPartial: (@Sendable (String) -> Void)?
+    /// Volatile per-turn context (e.g. retrieved memories). Kept out of `systemPrompt` so stable
+    /// instructions stay identical across turns and sessions can be reused. Providers that take a
+    /// single system string must fold this in themselves.
+    public let turnContext: String?
+
     public init(
         systemPrompt: String? = nil,
         maxTokens: Int? = nil,
         temperature: Double? = nil,
         trustState: TrustLevel = .trusted,
         forceEscalation: Bool = false,
-        conversationHistory: [ConversationTurn]? = nil
+        conversationHistory: [ConversationTurn]? = nil,
+        sessionID: String? = nil,
+        onPartial: (@Sendable (String) -> Void)? = nil,
+        turnContext: String? = nil
     ) {
         self.systemPrompt = systemPrompt
         self.maxTokens = maxTokens
@@ -102,6 +113,9 @@ public struct ModelExecutionContext: Sendable {
         self.trustState = trustState
         self.forceEscalation = forceEscalation
         self.conversationHistory = conversationHistory
+        self.sessionID = sessionID
+        self.onPartial = onPartial
+        self.turnContext = turnContext
     }
 }
 

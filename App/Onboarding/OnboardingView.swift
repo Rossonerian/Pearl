@@ -1,7 +1,5 @@
 import SwiftUI
 import AppKit
-import AVFoundation
-import CoreServices
 import Observation
 import PearlCore
 
@@ -9,43 +7,45 @@ import PearlCore
 public final class OnboardingViewModel {
     public var currentStep = 0
     public var selectedBrain = OnboardingView.BrainChoice.appleOnDevice
-    public var hotkeyString = "Ctrl + Opt + Space"
     public var pushToTalk = true
     public var apiKey = ""
-    public var micAuthorized = false
-    public var accessibilityAuthorized = false
-    public var automationAuthorized = false
-    public var updatesEnabled = true
-    
+    /// Live TCC status keyed by permission id (see OnboardingView.permissionRows).
+    public var statuses: [String: TCCPermissionState] = [:]
+
     public init() {}
 }
 
 /// SwiftUI Onboarding Flow for Pearl 3.3.0.
-/// Guides the user through choosing an execution brain, hotkey setup,
-/// TCC permissions, and verifies zero default personal data collection.
+/// Guides the user through choosing an execution brain, the global hotkey,
+/// and macOS permissions.
 public struct OnboardingView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @ObservedObject private var appearance = PearlAppearance.shared
     public var state = OnboardingViewModel()
     public var onFinish: (() -> Void)?
-    
+
+    /// The global hotkey is fixed in CarbonHotkeyManager; rebinding is not supported yet.
+    static let hotkeyLabel = "Ctrl + Opt + Space"
+    static let stepCount = 4
+
     public enum BrainChoice: String, CaseIterable, Identifiable {
         case appleOnDevice = "Apple Silicon Neural Engine"
-        case localWeights = "Local Open-Weights (MLX / Ollama)"
+        case localWeights = "Local Open-Weights (MLX)"
         case cloudBYO = "Cloud Frontier (BYO API Key)"
-        
+
         public var id: String { rawValue }
-        
+
         public var description: String {
             switch self {
             case .appleOnDevice:
                 return "Private Foundation Models accelerated by Apple Silicon Neural Engine. Zero network calls, zero token cost."
             case .localWeights:
-                return "Run quantized open models (Qwen 2.5 1.5B / Llama 3.2 3B) via MLX or Ollama with complete offline autonomy."
+                return "Run quantized open models (Qwen 2.5 1.5B / Llama 3.2 3B) via MLX with complete offline autonomy."
             case .cloudBYO:
-                return "Frontier reasoning via Anthropic or OpenAI over direct HTTPS using your personal API key."
+                return "Frontier reasoning via Anthropic over direct HTTPS using your personal API key."
             }
         }
-        
+
         public var badge: String {
             switch self {
             case .appleOnDevice: return "Recommended (Fastest)"
@@ -54,11 +54,50 @@ public struct OnboardingView: View {
             }
         }
     }
-    
+
+    /// One row in the permissions step. `settingsURL` opens the matching System Settings pane.
+    struct PermissionRow: Identifiable {
+        let id: String
+        let name: String
+        let description: String
+        let settingsURL: String
+        /// Offers an in-app request button in addition to "Open Settings".
+        let requestAction: RequestAction?
+
+        enum RequestAction { case accessibility, automation }
+    }
+
+    static let permissionRows: [PermissionRow] = [
+        PermissionRow(id: "microphone", name: "Microphone",
+                      description: "Required for push-to-talk voice input.",
+                      settingsURL: PermissionProbe.Pane.microphone, requestAction: nil),
+        PermissionRow(id: "speech_recognition", name: "Speech Recognition",
+                      description: "Transcribes voice commands.",
+                      settingsURL: PermissionProbe.Pane.speechRecognition, requestAction: nil),
+        PermissionRow(id: "accessibility", name: "Accessibility",
+                      description: "Global hotkey and active window context.",
+                      settingsURL: PermissionProbe.Pane.accessibility, requestAction: .accessibility),
+        PermissionRow(id: "screen_recording", name: "Screen Recording",
+                      description: "Screen text reading and screenshot capture.",
+                      settingsURL: PermissionProbe.Pane.screenRecording, requestAction: nil),
+        PermissionRow(id: "calendars", name: "Calendars",
+                      description: "Check availability and schedule events.",
+                      settingsURL: PermissionProbe.Pane.calendars, requestAction: nil),
+        PermissionRow(id: "reminders", name: "Reminders",
+                      description: "Create and complete Apple Reminders.",
+                      settingsURL: PermissionProbe.Pane.reminders, requestAction: nil),
+        PermissionRow(id: "automation", name: "Automation (Apple Events)",
+                      description: "Control Finder and System Events for workflow automation.",
+                      settingsURL: PermissionProbe.Pane.automation, requestAction: .automation),
+        PermissionRow(id: "notifications", name: "Notifications",
+                      description: "Pearl status alerts.",
+                      settingsURL: PermissionProbe.Pane.notifications, requestAction: nil)
+    ]
+
     public init(onFinish: (() -> Void)? = nil) {
         self.onFinish = onFinish
     }
-    
+
     public var body: some View {
         VStack(spacing: 0) {
             // Header
@@ -77,7 +116,7 @@ public struct OnboardingView: View {
                         .foregroundColor(.secondary)
                 }
                 Spacer()
-                Text("Step \(state.currentStep + 1) of 4")
+                Text("Step \(state.currentStep + 1) of \(Self.stepCount)")
                     .font(.system(.caption, design: .monospaced).monospacedDigit())
                     .padding(.horizontal, 8)
                     .padding(.vertical, 4)
@@ -85,9 +124,9 @@ public struct OnboardingView: View {
                     .cornerRadius(6)
             }
             .padding()
-            
+
             Divider()
-            
+
             // Step Body
             VStack {
                 switch state.currentStep {
@@ -105,9 +144,9 @@ public struct OnboardingView: View {
             }
             .padding(24)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            
+
             Divider()
-            
+
             // Footer Navigation
             HStack {
                 if state.currentStep > 0 {
@@ -115,33 +154,35 @@ public struct OnboardingView: View {
                         navigateStep(-1)
                     }
                     .keyboardShortcut("[", modifiers: .command)
+                    .buttonStyle(.glass)
                 }
-                
+
                 Spacer()
-                
-                if state.currentStep < 3 {
+
+                if state.currentStep < Self.stepCount - 1 {
                     Button("Continue") {
                         navigateStep(1)
                     }
                     .keyboardShortcut(.defaultAction)
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(.glassProminent)
                 } else {
                     Button("Launch Pearl") {
                         saveConfiguration()
                         onFinish?()
                     }
                     .keyboardShortcut(.defaultAction)
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(.glassProminent)
                 }
             }
             .padding()
         }
         .frame(width: 580, height: 480)
+        .tint(Color(nsColor: appearance.accentColor))
         .onAppear {
             checkPermissions()
         }
     }
-    
+
     // MARK: - Step 1: Philosophy & Brain
     private var stepPhilosophyAndBrain: some View {
         VStack(alignment: .leading, spacing: 16) {
@@ -152,12 +193,12 @@ public struct OnboardingView: View {
                     .font(.subheadline)
                     .foregroundColor(.secondary)
             }
-            
+
             Divider()
-            
+
             Text("Choose Your Primary Brain:")
                 .font(.headline)
-            
+
             ForEach(BrainChoice.allCases) { choice in
                 Button {
                     state.selectedBrain = choice
@@ -167,7 +208,7 @@ public struct OnboardingView: View {
                             .foregroundColor(state.selectedBrain == choice ? .accentColor : .secondary)
                             .padding(.top, 2)
                             .accessibilityHidden(true)
-                        
+
                         VStack(alignment: .leading, spacing: 4) {
                             HStack {
                                 Text(choice.rawValue)
@@ -187,8 +228,12 @@ public struct OnboardingView: View {
                         }
                     }
                     .padding(10)
-                    .background(state.selectedBrain == choice ? Color.accentColor.opacity(0.08) : Color.clear)
-                    .cornerRadius(8)
+                    .glassEffect(
+                        state.selectedBrain == choice
+                            ? .regular.tint(Color(nsColor: appearance.accentColor).opacity(0.25))
+                            : .identity,
+                        in: .rect(cornerRadius: 10)
+                    )
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -197,128 +242,107 @@ public struct OnboardingView: View {
                 .accessibilityHint(choice.description)
                 .accessibilityAddTraits(state.selectedBrain == choice ? [.isSelected] : [])
             }
-            
+
             if state.selectedBrain == .cloudBYO {
                 HStack {
-                    Text("API Key:")
+                    Text("Anthropic API Key:")
                         .font(.caption)
-                    SecureField("sk-ant-... or sk-...", text: Binding(get: { state.apiKey }, set: { state.apiKey = $0 }))
+                    SecureField("sk-ant-...", text: Binding(get: { state.apiKey }, set: { state.apiKey = $0 }))
                         .textFieldStyle(.roundedBorder)
                         .font(.caption)
                 }
+                Text("Stored in the macOS Keychain when you press Launch Pearl.")
+                    .font(.caption2)
+                    .foregroundColor(.secondary)
             }
         }
     }
-    
+
     // MARK: - Step 2: Hotkey & Audio
     private var stepHotkeyAndAudio: some View {
         VStack(alignment: .leading, spacing: 18) {
             Text("Hotkey & Voice Trigger")
                 .font(.headline)
-            
+
             VStack(alignment: .leading, spacing: 8) {
                 Text("Global Hotkey:")
                     .font(.subheadline)
                     .fontWeight(.medium)
-                HStack {
-                    Text(state.hotkeyString)
-                        .font(.system(.body, design: .monospaced))
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 8)
-                        .background(Color.secondary.opacity(0.12))
-                        .cornerRadius(6)
-                    Spacer()
-                    Button("Default (⌃⌥Space)") {
-                        state.hotkeyString = "Ctrl + Opt + Space"
-                    }
-                    .buttonStyle(.bordered)
-                }
-                Text("Press anywhere across macOS to toggle the lightweight Notch HUD pill.")
+                Text(Self.hotkeyLabel)
+                    .font(.system(.body, design: .monospaced))
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .background(Color.secondary.opacity(0.12))
+                    .cornerRadius(6)
+                Text("Press anywhere across macOS to toggle the lightweight Notch HUD pill. The hotkey cannot be changed yet.")
                     .font(.caption)
                     .foregroundColor(.secondary)
             }
-            
+
             Divider()
-            
+
             VStack(alignment: .leading, spacing: 10) {
                 Text("Voice Interaction Mode:")
                     .font(.subheadline)
                     .fontWeight(.medium)
-                
-                Toggle("Push-to-Talk (Hold Hotkey to Speak)", isOn: Binding(get: { state.pushToTalk }, set: { state.pushToTalk = $0 }))
+
+                Toggle("Press Ctrl+Opt+Space, speak, and Pearl answers when you finish.", isOn: Binding(get: { state.pushToTalk }, set: { state.pushToTalk = $0 }))
                     .toggleStyle(.checkbox)
-                
-                Text(state.pushToTalk ? 
-                     "Microphone is engaged only while holding the hotkey. Immediate release triggers endpoint in <10ms." : 
-                     "Hands-free mode with Silero VAD and real-time 60 Hz barge-in cancellation.")
+
+                Text(state.pushToTalk ?
+                     "Press Ctrl+Opt+Space once, speak naturally, and Pearl answers when you pause." :
+                     "Hands-free mode: Pearl does not need the hotkey to keep listening.")
                     .font(.caption)
                     .foregroundColor(.secondary)
             }
-            
+
             Divider()
-            
-            Toggle("Check for Updates via Sparkle (EdDSA Verified, Zero Telemetry)", isOn: Binding(get: { state.updatesEnabled }, set: { state.updatesEnabled = $0 }))
-                .toggleStyle(.checkbox)
-                .font(.subheadline)
-            Text("Update checks download appcast.xml directly from GitHub. Hardware specs and system profiling are strictly disabled.")
+
+            Text("Updates: install new versions via Homebrew (`brew upgrade --cask pearl`).")
                 .font(.caption)
                 .foregroundColor(.secondary)
         }
     }
-    
+
     // MARK: - Step 3: Permissions Guide
     private var stepPermissionsGuide: some View {
-        VStack(alignment: .leading, spacing: 16) {
+        VStack(alignment: .leading, spacing: 12) {
             Text("System Permissions (TCC)")
                 .font(.headline)
-            Text("Pearl requests only the minimum macOS permissions required to listen to voice commands and automate applications.")
+            Text("Pearl requests only the minimum macOS permissions it needs. Permissions you skip can be granted later in Settings.")
                 .font(.subheadline)
                 .foregroundColor(.secondary)
-            
-            VStack(spacing: 12) {
-                permissionRow(
-                    name: "Microphone",
-                    description: "Required for push-to-talk voice input streaming.",
-                    granted: state.micAuthorized,
-                    prefPane: "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone"
-                )
-                
-                permissionRow(
-                    name: "Accessibility",
-                    description: "Required for global hotkey registration and active window context.",
-                    granted: state.accessibilityAuthorized,
-                    prefPane: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
-                )
-                
-                permissionRow(
-                    name: "Automation (Apple Events)",
-                    description: "Required to interact safely with Safari, Music, Notes, and Mail.",
-                    granted: state.automationAuthorized,
-                    prefPane: "x-apple.systempreferences:com.apple.preference.security?Privacy_Automation"
-                )
+
+            ScrollView {
+                VStack(spacing: 8) {
+                    ForEach(Self.permissionRows) { row in
+                        permissionRow(row)
+                    }
+                }
+                .padding(.vertical, 2)
             }
-            
-            Spacer()
-            
+
             Button("Re-check Permissions") {
                 checkPermissions()
             }
             .buttonStyle(.link)
         }
+        .frame(maxHeight: .infinity, alignment: .top)
     }
-    
+
     // MARK: - Step 4: Verification & Finish
     private var stepVerificationAndFinish: some View {
         VStack(spacing: 18) {
             Image(systemName: "checkmark.shield.fill")
                 .resizable()
                 .frame(width: 56, height: 56)
-                .foregroundColor(.green)
-            
+                .foregroundColor(Color(nsColor: appearance.accentColor))
+                .accessibilityHidden(true)
+
             Text("Ready to Deploy")
                 .font(.title3)
                 .fontWeight(.bold)
-            
+
             VStack(alignment: .leading, spacing: 8) {
                 HStack {
                     Image(systemName: "checkmark.circle.fill").foregroundColor(.green)
@@ -326,7 +350,7 @@ public struct OnboardingView: View {
                 }
                 HStack {
                     Image(systemName: "checkmark.circle.fill").foregroundColor(.green)
-                    Text("Activation Hotkey: \(state.hotkeyString)").font(.subheadline)
+                    Text("Activation Hotkey: \(Self.hotkeyLabel)").font(.subheadline)
                 }
                 HStack {
                     Image(systemName: "checkmark.circle.fill").foregroundColor(.green)
@@ -338,19 +362,18 @@ public struct OnboardingView: View {
                 }
             }
             .padding()
-            .background(Color.secondary.opacity(0.08))
-            .cornerRadius(8)
-            
+            .glassEffect(.regular, in: .rect(cornerRadius: 14))
+
             Text("Press **Launch Pearl** to start the resident daemon. You can reopen this guide anytime from the menu bar status icon.")
                 .font(.caption)
                 .foregroundColor(.secondary)
                 .multilineTextAlignment(.center)
         }
     }
-    
+
     // MARK: - Helpers
     private func navigateStep(_ delta: Int) {
-        let target = max(0, min(3, state.currentStep + delta))
+        let target = max(0, min(Self.stepCount - 1, state.currentStep + delta))
         if reduceMotion {
             state.currentStep = target
         } else {
@@ -360,34 +383,41 @@ public struct OnboardingView: View {
         }
     }
 
-    private func permissionRow(name: String, description: String, granted: Bool, prefPane: String) -> some View {
-        HStack {
-            Image(systemName: granted ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
-                .foregroundColor(granted ? .green : .orange)
+    private func permissionRow(_ row: PermissionRow) -> some View {
+        let status = state.statuses[row.id] ?? .notDetermined
+        return HStack {
+            Image(systemName: status.symbolName)
+                .foregroundColor(status.tintColor)
                 .accessibilityHidden(true)
-            
+
             VStack(alignment: .leading, spacing: 2) {
-                Text(name).fontWeight(.medium)
-                Text(description).font(.caption).foregroundColor(.secondary)
+                Text(row.name).fontWeight(.medium)
+                Text(row.description).font(.caption).foregroundColor(.secondary)
             }
-            
+
             Spacer()
-            
-            if !granted {
-                Button(name.contains("Automation") ? "Request Permission" : "Open Settings") {
-                    if name.contains("Automation") {
-                        requestAutomationPermission()
-                    } else if let url = URL(string: prefPane) {
+
+            Text(status.label)
+                .font(.system(.caption, design: .monospaced))
+                .foregroundColor(status.tintColor)
+
+            if status != .granted {
+                if let request = row.requestAction {
+                    Button("Request") {
+                        performRequest(request)
+                    }
+                    .buttonStyle(.glass)
+                    .font(.caption)
+                    .accessibilityLabel("Request \(row.name) permission")
+                }
+                Button("Open Settings") {
+                    if let url = URL(string: row.settingsURL) {
                         NSWorkspace.shared.open(url)
                     }
                 }
-                .buttonStyle(.bordered)
+                .buttonStyle(.link)
                 .font(.caption)
-                .accessibilityLabel("Open \(name) in System Settings")
-            } else {
-                Text("Granted")
-                    .font(.caption)
-                    .foregroundColor(.green)
+                .accessibilityLabel("Open \(row.name) in System Settings")
             }
         }
         .padding(8)
@@ -395,51 +425,46 @@ public struct OnboardingView: View {
         .cornerRadius(6)
         .accessibilityElement(children: .contain)
     }
-    
-    private func checkPermissions() {
-        switch AVCaptureDevice.authorizationStatus(for: .audio) {
-        case .authorized: state.micAuthorized = true
-        default: state.micAuthorized = false
-        }
-        state.accessibilityAuthorized = AXIsProcessTrusted()
-        state.automationAuthorized = checkAutomationPermission()
-    }
-    
-    private func checkAutomationPermission() -> Bool {
-        var targetDesc = AEAddressDesc()
-        let bundleId = "com.apple.finder"
-        let err = bundleId.withCString { cStr in
-            AECreateDesc(DescType(typeApplicationBundleID), cStr, strlen(cStr), &targetDesc)
-        }
-        guard err == noErr else { return false }
-        defer { AEDisposeDesc(&targetDesc) }
-        let status = AEDeterminePermissionToAutomateTarget(&targetDesc, DescType(typeWildCard), DescType(typeWildCard), false)
-        return status == noErr
-    }
-    
-    private func requestAutomationPermission() {
-        for target in ["com.apple.finder", "com.apple.systemevents"] {
-            var targetDesc = AEAddressDesc()
-            let err = target.withCString { cStr in
-                AECreateDesc(DescType(typeApplicationBundleID), cStr, strlen(cStr), &targetDesc)
-            }
-            if err == noErr {
-                defer { AEDisposeDesc(&targetDesc) }
-                _ = AEDeterminePermissionToAutomateTarget(&targetDesc, DescType(typeWildCard), DescType(typeWildCard), true)
-            }
-            let appName = (target == "com.apple.finder") ? "Finder" : "System Events"
-            var scriptErr: NSDictionary?
-            let script = NSAppleScript(source: "tell application \"\(appName)\" to return name")
-            _ = script?.executeAndReturnError(&scriptErr)
+
+    private func performRequest(_ action: PermissionRow.RequestAction) {
+        switch action {
+        case .accessibility:
+            PermissionProbe.requestAccessibility()
+        case .automation:
+            state.statuses["automation"] = PermissionProbe.automation(prompt: true)
         }
         checkPermissions()
     }
-    
+
+    private func checkPermissions() {
+        state.statuses["microphone"] = PermissionProbe.microphone()
+        state.statuses["speech_recognition"] = PermissionProbe.speechRecognition()
+        state.statuses["accessibility"] = PermissionProbe.accessibility()
+        state.statuses["screen_recording"] = PermissionProbe.screenRecording()
+        state.statuses["calendars"] = PermissionProbe.calendars()
+        state.statuses["reminders"] = PermissionProbe.reminders()
+        state.statuses["automation"] = PermissionProbe.automation(prompt: false)
+        PermissionProbe.notifications { status in
+            Task { @MainActor in
+                state.statuses["notifications"] = status
+            }
+        }
+    }
+
     private func saveConfiguration() {
         var config = PearlConfig.load()
         config.pushToTalkDefault = state.pushToTalk
-        config.hotkey = state.hotkeyString.lowercased().replacingOccurrences(of: " ", with: "")
         config.mlxEnabled = (state.selectedBrain == .localWeights)
         config.save()
+
+        let key = state.apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        if state.selectedBrain == .cloudBYO, !key.isEmpty {
+            do {
+                try KeychainService.shared.saveKey(key, account: "anthropic")
+            } catch {
+                NSLog("[Pearl] Failed to save Anthropic API key to Keychain: %@", error.localizedDescription)
+            }
+        }
+        state.apiKey = ""
     }
 }

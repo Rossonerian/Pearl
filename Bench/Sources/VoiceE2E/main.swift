@@ -1,5 +1,6 @@
 import AVFoundation
 import Foundation
+import BenchCore
 import PearlCore
 import PearlTools
 import PearlVoice
@@ -105,7 +106,7 @@ struct VoiceE2EBenchmarkRunner {
             csvLines.append("\(i + 1),\(String(format: "%.4f", bargeInLatencies[i])),\(String(format: "%.4f", e2eLatencies[i]))")
         }
         
-        let outDir = URL(fileURLWithPath: "/Users/rossonerian/Projects/Pearl/Bench/results")
+        let outDir = PearlRepo.root.appendingPathComponent("Bench/results")
         let outURL = outDir.appendingPathComponent("voice_e2e.csv")
         try? csvLines.joined(separator: "\n").write(to: outURL, atomically: true, encoding: .utf8)
         print("Saved Voice E2E benchmark CSV to: \(outURL.path)")
