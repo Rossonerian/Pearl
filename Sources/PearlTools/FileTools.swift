@@ -155,7 +155,7 @@ public final class SearchFilesTool: PearlTool {
     public let description = "Search allowed directories for files matching substring or extension"
     public let tier = ToolTier.t0Observe
     public let requiredTCC: [TCCService] = []
-    public let isReversible = false
+    public let isReversible = true
 
     public var argumentDescriptors: [ToolArgumentDescriptor] {
         return [
@@ -266,7 +266,7 @@ public final class ReadFileSafeTool: PearlTool {
     public let description = "Safely read up to 64 KB of a file within allowed folders via QuarantinedReader"
     public let tier = ToolTier.t0Observe
     public let requiredTCC: [TCCService] = []
-    public let isReversible = false
+    public let isReversible = true
 
     public var argumentDescriptors: [ToolArgumentDescriptor] {
         return [

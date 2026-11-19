@@ -6,7 +6,7 @@ public final class GitStatusTool: PearlTool {
     public let description = "Check repository status and active branch in registered projects or current directory"
     public let tier = ToolTier.t0Observe
     public let requiredTCC: [TCCService] = []
-    public let isReversible = false
+    public let isReversible = true
     
     public init() {}
     

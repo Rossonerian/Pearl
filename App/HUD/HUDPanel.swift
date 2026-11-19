@@ -2,9 +2,9 @@ import AppKit
 
 /// Floating HUD Panel managing window geometry, animations, and interactive surfaces.
 ///
-/// Anchors directly below the physical notch / top screen edge (`screenMaxY - 6.0`).
-/// The window size comes from `HUDView.desiredWindowSize`, which accounts for the stacked input bar,
-/// response card, and history panel, plus the transparent glow insets. Expansion animates at 60 Hz.
+/// The capsule sits flush under the notch on notched displays, or just below the menu bar elsewhere, on the screen
+/// that holds the mouse cursor. The window size comes from `HUDView.desiredWindowSize`, which accounts for the stacked
+/// input bar, response card, and history panel, plus the transparent glow insets. Expansion animates at 60 Hz.
 public final class HUDPanel: NSPanel {
     public let hudView: HUDView
 
@@ -12,13 +12,27 @@ public final class HUDPanel: NSPanel {
     private var autoLeaveWorkItem: DispatchWorkItem?
     private var appSwitchObserver: NSObjectProtocol?
     private var appearanceObserver: NSObjectProtocol?
+    private var screenObserver: NSObjectProtocol?
     private var lastAnnouncedText: String = ""
+
+    // Follow-up window (Siri-style): stays open after an answer, extended by key presses and hover.
+    private var followUpActive = false
+    private var followUpSeconds: TimeInterval = 8
+    private var lastFollowUpExtendAt: TimeInterval = 0
 
     // Click-through: the transparent glow inset is ignored by the mouse unless the cursor is over an interactive surface.
     private var mouseMovedLocalMonitor: Any?
     private var mouseMovedGlobalMonitor: Any?
+    private var lastClickThroughUpdateAt: TimeInterval = 0
+    private var clickThroughWork: DispatchWorkItem?
+    private static let clickThroughMinInterval: TimeInterval = 1.0 / 30.0
 
     public var onTextInputOpened: (() -> Void)?
+    /// Escape on the HUD. AppDelegate decides whether it stops an agent run or cancels the current turn.
+    /// When nil, Escape simply hides the HUD.
+    public var onEscapePressed: (() -> Void)?
+    /// Called whenever the HUD hides, so the app can stop listening and speech.
+    public var onHide: (() -> Void)?
 
     /// When false (default), live speech partials are not shown in the capsule; it reads "Listening...".
     public var showUserTranscript: Bool {
@@ -29,28 +43,45 @@ public final class HUDPanel: NSPanel {
     public override var canBecomeKey: Bool { true }
     public override var canBecomeMain: Bool { false }
 
+    /// The screen the HUD belongs on: the one under the mouse cursor, else the menu-bar screen.
+    static func targetScreen() -> NSScreen? {
+        let mouse = NSEvent.mouseLocation
+        if let screen = NSScreen.screens.first(where: { NSMouseInRect(mouse, $0.frame, false) }) {
+            return screen
+        }
+        return NSScreen.screens.first ?? NSScreen.main
+    }
+
     /// Computes the window rect for the given window size, anchored according to `PearlAppearance.hudPosition`.
-    /// `insets` are the transparent glow insets. Top-anchored windows rise by the top inset so the capsule's
-    /// top edge stays 6 pt below the screen top; the inset above it is transparent and click-through.
+    /// `insets` are the transparent glow insets. The capsule's top edge sits flush under the notch (`frame.maxY`
+    /// minus the top safe-area inset) on notched screens, and just below the menu bar on the others.
+    /// The inset above the capsule is transparent and click-through.
     private static func anchoredRect(size: NSSize, insets: NSEdgeInsets) -> NSRect {
-        let screen = NSScreen.main?.visibleFrame ?? NSScreen.main?.frame ?? NSRect(x: 0, y: 0, width: 1470, height: 956)
+        guard let screen = targetScreen() else {
+            return NSRect(origin: .zero, size: size)
+        }
         let margin: CGFloat = 16.0
-        let topY = screen.maxY - 6.0 - size.height + insets.top
+        let notchInset = screen.safeAreaInsets.top
+        let capsuleTop: CGFloat = notchInset > 0
+            ? screen.frame.maxY - notchInset
+            : screen.visibleFrame.maxY - 6.0
+        let topY = capsuleTop + insets.top - size.height
+        let visible = screen.visibleFrame
         let x: CGFloat
         let y: CGFloat
         switch PearlAppearance.shared.hudPosition {
         case .notch:
-            x = screen.origin.x + (screen.width - size.width) / 2.0
+            x = screen.frame.midX - size.width / 2.0
             y = topY
         case .topLeft:
-            x = screen.minX + margin - insets.left
+            x = visible.minX + margin - insets.left
             y = topY
         case .topRight:
-            x = screen.maxX - margin + insets.right - size.width
+            x = visible.maxX - margin + insets.right - size.width
             y = topY
         case .bottomCenter:
-            x = screen.origin.x + (screen.width - size.width) / 2.0
-            y = screen.minY + margin - insets.bottom
+            x = screen.frame.midX - size.width / 2.0
+            y = visible.minY + margin - insets.bottom
         }
         return NSRect(x: x, y: y, width: size.width, height: size.height)
     }
@@ -71,12 +102,16 @@ public final class HUDPanel: NSPanel {
             defer: false
         )
 
+        // Glass legibility: the HUD is always drawn in dark appearance, so labels and the fallback fill agree.
+        self.appearance = NSAppearance(named: .darkAqua)
         self.isOpaque = false
         self.backgroundColor = .clear
         self.level = .statusBar
         self.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle, .fullScreenAuxiliary]
         self.hasShadow = true
         self.hidesOnDeactivate = false
+        // Keyboard focus without activating Pearl: the panel becomes key, the user's app stays frontmost.
+        self.becomesKeyOnlyIfNeeded = false
         self.contentView = hudView
 
         setupCallbacks()
@@ -90,11 +125,34 @@ public final class HUDPanel: NSPanel {
                 self?.syncWindowFrameToState(animated: true)
             }
         }
+
+        screenObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.syncWindowFrameToState(animated: false)
+            }
+        }
     }
 
     private func setupCallbacks() {
         hudView.onDismissRequested = { [weak self] in
-            self?.hidePill()
+            guard let self else { return }
+            if let onEscapePressed = self.onEscapePressed {
+                onEscapePressed()
+            } else {
+                self.hidePill()
+            }
+        }
+
+        hudView.onUserInteraction = { [weak self] in
+            self?.extendFollowUpIfNeeded()
+        }
+
+        hudView.onResponseToggled = { [weak self] in
+            self?.syncWindowFrameToState(animated: true)
         }
 
         hudView.onToggleHistoryRequested = { [weak self] in
@@ -111,10 +169,7 @@ public final class HUDPanel: NSPanel {
                 self.cancelAutoLeave()
                 self.onTextInputOpened?()
                 self.syncWindowFrameToState(animated: true)
-                self.makeKeyAndOrderFront(nil)
-                NSApp.activate(ignoringOtherApps: true)
-                self.makeFirstResponder(self.hudView.commandTextField)
-                self.announceVoiceOver("Command input expanded")
+                self.focusCommandField()
             } else {
                 self.syncWindowFrameToState(animated: true)
             }
@@ -123,6 +178,13 @@ public final class HUDPanel: NSPanel {
         hudView.onConfirmationResolved = { [weak self] in
             self?.syncWindowFrameToState(animated: true)
         }
+    }
+
+    /// Makes the panel key so typing lands in the command field. Pearl is not activated, so the user's app keeps focus.
+    private func focusCommandField() {
+        makeKeyAndOrderFront(nil)
+        makeFirstResponder(hudView.commandTextField)
+        announceVoiceOver("Command input expanded")
     }
 
     // MARK: - Frame Synchronization
@@ -161,6 +223,7 @@ public final class HUDPanel: NSPanel {
         if !hudView.inputSurface.isHidden { surfaces.append(hudView.inputSurface) }
         if !hudView.responseSurface.isHidden { surfaces.append(hudView.responseSurface) }
         if !hudView.historySurface.isHidden { surfaces.append(hudView.historySurface) }
+        if !hudView.agentPlanHost.isHidden { surfaces.append(hudView.agentPlanHost) }
         return surfaces.map { $0.convert($0.bounds, to: nil) }
     }
 
@@ -176,6 +239,30 @@ public final class HUDPanel: NSPanel {
             rect.offsetBy(dx: origin.x, dy: origin.y).insetBy(dx: -1, dy: -1).contains(mouse)
         }
         ignoresMouseEvents = !overInteractive
+        if overInteractive {
+            extendFollowUpIfNeeded()
+        }
+    }
+
+    /// Re-evaluates click-through at most 30 times per second. A trailing update runs so the last position counts.
+    private func throttledClickThroughUpdate() {
+        let now = ProcessInfo.processInfo.systemUptime
+        let elapsed = now - lastClickThroughUpdateAt
+        if elapsed >= Self.clickThroughMinInterval {
+            lastClickThroughUpdateAt = now
+            updateClickThrough()
+        } else if clickThroughWork == nil {
+            let work = DispatchWorkItem { [weak self] in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    self.clickThroughWork = nil
+                    self.lastClickThroughUpdateAt = ProcessInfo.processInfo.systemUptime
+                    self.updateClickThrough()
+                }
+            }
+            clickThroughWork = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + (Self.clickThroughMinInterval - elapsed), execute: work)
+        }
     }
 
     /// Starts tracking the pointer while visible and re-evaluates click-through. Stops tracking when hidden.
@@ -192,13 +279,13 @@ public final class HUDPanel: NSPanel {
         guard mouseMovedLocalMonitor == nil, mouseMovedGlobalMonitor == nil else { return }
         mouseMovedLocalMonitor = NSEvent.addLocalMonitorForEvents(matching: .mouseMoved) { [weak self] event in
             MainActor.assumeIsolated {
-                self?.updateClickThrough()
+                self?.throttledClickThroughUpdate()
             }
             return event
         }
         mouseMovedGlobalMonitor = NSEvent.addGlobalMonitorForEvents(matching: .mouseMoved) { [weak self] _ in
             MainActor.assumeIsolated {
-                self?.updateClickThrough()
+                self?.throttledClickThroughUpdate()
             }
         }
     }
@@ -212,6 +299,8 @@ public final class HUDPanel: NSPanel {
             NSEvent.removeMonitor(monitor)
             mouseMovedGlobalMonitor = nil
         }
+        clickThroughWork?.cancel()
+        clickThroughWork = nil
         ignoresMouseEvents = true
     }
 
@@ -221,6 +310,7 @@ public final class HUDPanel: NSPanel {
     /// (called up to ~20 Hz) and does not re-announce each update.
     public func showStreamingResponse(_ text: String) {
         guard !hudView.isConfirmationActive else { return }
+        cancelAutoLeave()
         hudView.presentStatus(text, phase: .speaking)
         syncWindowFrameToState(animated: false)
         if !isVisible {
@@ -232,7 +322,9 @@ public final class HUDPanel: NSPanel {
 
     /// Shows a status line or response. The voice phase is inferred from the text ("Listening..." listens,
     /// "Thinking..." with `thinking: true` thinks, idle lines stay idle, anything else is a spoken response).
+    /// Any pending auto-leave is cancelled first, so a stale timer cannot hide a newer status.
     public func showPill(text: String = "Pearl standing by", thinking: Bool = false, tierBadge: String? = nil, isLocal: Bool = true) {
+        cancelAutoLeave()
         if hudView.isConfirmationActive {
             hudView.dismissToolConfirmation()
         }
@@ -257,6 +349,36 @@ public final class HUDPanel: NSPanel {
         stopPointerTracking()
         CATransaction.flush()
         lastAnnouncedText = ""
+        onHide?()
+    }
+
+    // MARK: - Agent Plan Card
+
+    /// True while the live plan card is shown below the capsule.
+    public var isAgentPlanCardShown: Bool { hudView.isAgentPlanShown }
+
+    /// Shows the plan card below the capsule. Does nothing while a confirmation banner is on screen.
+    public func showAgentPlanCard() {
+        guard !hudView.isConfirmationActive else { return }
+        cancelAutoLeave()
+        hudView.setAgentPlanShown(true)
+        syncWindowFrameToState(animated: true)
+        orderFront(nil)
+        refreshClickThrough()
+        CATransaction.flush()
+    }
+
+    /// Hides the plan card and leaves the capsule for the caller to set (for example a collapsed "working" pill).
+    public func hideAgentPlanCard() {
+        hudView.setAgentPlanShown(false)
+        syncWindowFrameToState(animated: true)
+        refreshClickThrough()
+    }
+
+    /// Re-measures the plan card after its step list or message changed.
+    public func refreshAgentPlanCard() {
+        guard hudView.isAgentPlanShown else { return }
+        syncWindowFrameToState(animated: false)
     }
 
     // MARK: - Voice Visuals
@@ -289,10 +411,7 @@ public final class HUDPanel: NSPanel {
         }
         syncWindowFrameToState(animated: true)
         if expanded {
-            makeKeyAndOrderFront(nil)
-            NSApp.activate(ignoringOtherApps: true)
-            makeFirstResponder(hudView.commandTextField)
-            announceVoiceOver("Command input expanded")
+            focusCommandField()
         }
     }
 
@@ -320,18 +439,25 @@ public final class HUDPanel: NSPanel {
         }
 
         if seconds > 0 {
-            let workItem = DispatchWorkItem { [weak self] in
-                guard let self = self else { return }
-                if !self.hudView.isConfirmationActive && !self.hudView.isHistoryExpanded && !self.hudView.isTextInputExpanded {
-                    self.hidePill()
-                }
-            }
-            self.autoLeaveWorkItem = workItem
-            DispatchQueue.main.asyncAfter(deadline: .now() + seconds, execute: workItem)
+            armAutoLeaveWorkItem(after: seconds)
         }
     }
 
-    /// Cancels any scheduled auto-leave work item and unregisters the application activation observer.
+    /// Replaces the pending auto-leave timer. Does not touch the app-switch observer or the follow-up state.
+    private func armAutoLeaveWorkItem(after seconds: TimeInterval) {
+        autoLeaveWorkItem?.cancel()
+        let workItem = DispatchWorkItem { [weak self] in
+            guard let self = self else { return }
+            if !self.hudView.isConfirmationActive && !self.hudView.isHistoryExpanded && !self.hudView.isTextInputExpanded {
+                self.hidePill()
+            }
+        }
+        autoLeaveWorkItem = workItem
+        DispatchQueue.main.asyncAfter(deadline: .now() + seconds, execute: workItem)
+    }
+
+    /// Cancels any scheduled auto-leave work item, unregisters the application activation observer and ends
+    /// the follow-up window.
     public func cancelAutoLeave() {
         autoLeaveWorkItem?.cancel()
         autoLeaveWorkItem = nil
@@ -340,11 +466,45 @@ public final class HUDPanel: NSPanel {
             NSWorkspace.shared.notificationCenter.removeObserver(observer)
             appSwitchObserver = nil
         }
+
+        if followUpActive {
+            followUpActive = false
+            hudView.setFollowUpHint(false)
+        }
+    }
+
+    // MARK: - Follow-up Window
+
+    /// True while the HUD waits after an answer for a follow-up (typed or spoken).
+    public var isFollowUpActive: Bool { followUpActive }
+
+    /// After an answer finishes, keeps the HUD open in the "Follow up…" state for `seconds`. Key presses and
+    /// hovering over the HUD extend the window; Escape closes it. The session keeps running.
+    public func beginFollowUpWindow(seconds: TimeInterval = 8) {
+        guard !hudView.isConfirmationActive else { return }
+        scheduleAutoLeave(after: seconds, dismissOnAppSwitch: true)
+        followUpSeconds = seconds
+        followUpActive = true
+        lastFollowUpExtendAt = ProcessInfo.processInfo.systemUptime
+        hudView.setFollowUpHint(true)
+    }
+
+    /// Re-arms the follow-up timer on user activity. Throttled to twice per second.
+    private func extendFollowUpIfNeeded() {
+        guard followUpActive, isVisible else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        guard now - lastFollowUpExtendAt >= 0.5 else { return }
+        lastFollowUpExtendAt = now
+        armAutoLeaveWorkItem(after: followUpSeconds)
     }
 
     deinit {
         cancelAutoLeave()
+        clickThroughWork?.cancel()
         if let observer = appearanceObserver {
+            NotificationCenter.default.removeObserver(observer)
+        }
+        if let observer = screenObserver {
             NotificationCenter.default.removeObserver(observer)
         }
         if let monitor = mouseMovedLocalMonitor {
@@ -358,6 +518,7 @@ public final class HUDPanel: NSPanel {
     // MARK: - Interactive Tool Confirmation
 
     /// Presents an interactive prompt inside the HUD capsule for tool proposals requiring confirmation.
+    /// Return and Escape cancel; Cmd+Return (or a click on Confirm) confirms.
     public func showConfirmation(
         toolName: String,
         prompt: String,
@@ -407,6 +568,7 @@ public final class HUDPanel: NSPanel {
         syncWindowFrameToState(animated: true)
     }
 
+    /// Records a finished conversation turn. One-off device commands (volume, timers, battery, time) are not kept.
     public func recordTurn(
         userUtterance: String,
         assistantResponse: String,
@@ -414,6 +576,7 @@ public final class HUDPanel: NSPanel {
         isLocal: Bool = true,
         latencyMs: Double? = nil
     ) {
+        guard !HUDHistoryPolicy.isOneOff(userUtterance) else { return }
         let lower = (badgeLabel ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let cleanedBadge: String? = (isLocal || lower.isEmpty || lower == "on device" || lower == "ready" || lower == "t1 local") ? nil : badgeLabel
         let record = HUDTurnRecord(

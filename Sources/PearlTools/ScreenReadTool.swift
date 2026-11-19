@@ -17,7 +17,7 @@ public final class ScreenReadTool: PearlTool {
     public let description = "Read visible text displayed on screen using ScreenCaptureKit and Vision OCR in-memory"
     public let tier = ToolTier.t0Observe
     public let requiredTCC: [TCCService] = [.screenRecording]
-    public let isReversible = false
+    public let isReversible = true
     
     public var argumentDescriptors: [ToolArgumentDescriptor] {
         return []

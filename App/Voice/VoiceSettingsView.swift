@@ -1,22 +1,16 @@
 import AppKit
-import Combine
 import PearlVoice
 import SwiftUI
 
-/// The Voice tab of Settings: reply engine, neural voice installation, voice pickers and sound options.
+/// The Voice pane of Settings: reply engine, neural voice installation, voice pickers and sound options.
 struct VoiceSettingsView: View {
     @State private var engine: TTSEngineKind = VoicePreferences.engine
     @State private var neuralVoice: String = VoicePreferences.neuralVoiceIdentifier
     @State private var neuralSpeed: Double = VoicePreferences.neuralSpeed
-    @State private var neuralInstalled = NeuralTTSEngine.isInstalled
     @State private var systemVoice: String = VoicePreferences.preferredVoiceIdentifier ?? ""
     @State private var systemVoices: [VoiceInfo] = []
     @State private var cuesEnabled: Bool = VoicePreferences.cuesEnabled
-    @State private var speakResponses: Bool = VoicePreferences.speakResponses
-    @State private var copyNotice = ""
-
-    /// Re-checks installation while the Voice tab is open, so the status updates once the installer finishes.
-    private let installWatch = Timer.publish(every: 3, on: .main, in: .common).autoconnect()
+    @State private var captionsEnabled: Bool = VoicePreferences.captionsEnabled
 
     var body: some View {
         Form {
@@ -28,37 +22,32 @@ struct VoiceSettingsView: View {
                 systemSection
             }
 
-            Section(header: Label("Sound & Replies", systemImage: "speaker.wave.2")) {
+            Section(header: Label("Sound & Captions", systemImage: "speaker.wave.2")) {
                 Toggle("Sound cues", isOn: $cuesEnabled)
                     .onChange(of: cuesEnabled) { _, newValue in
                         VoicePreferences.cuesEnabled = newValue
                     }
                 Text("A soft tone when Pearl starts and stops listening.")
                     .font(.caption)
-                    .foregroundColor(.secondary)
+                    .foregroundStyle(.secondary)
 
-                Toggle("Speak responses", isOn: $speakResponses)
-                    .onChange(of: speakResponses) { _, newValue in
-                        VoicePreferences.speakResponses = newValue
+                Toggle("Show captions", isOn: $captionsEnabled)
+                    .onChange(of: captionsEnabled) { _, newValue in
+                        VoicePreferences.captionsEnabled = newValue
                     }
-                Text("Voice questions are answered aloud as the reply is written.")
+                Text("Shows the spoken reply as text in the HUD while Pearl talks.")
                     .font(.caption)
-                    .foregroundColor(.secondary)
+                    .foregroundStyle(.secondary)
             }
         }
         .formStyle(.grouped)
         .onAppear(perform: refresh)
-        .onReceive(installWatch) { _ in
-            if !neuralInstalled {
-                neuralInstalled = NeuralTTSEngine.isInstalled
-            }
-        }
     }
 
     // MARK: - Engine
 
     private var engineSection: some View {
-        Section(header: Label("Voice engine", systemImage: "waveform")) {
+        Section(header: Label("Voice Engine", systemImage: "waveform")) {
             Picker("Engine", selection: Binding(
                 get: { engine },
                 set: { newValue in
@@ -70,62 +59,14 @@ struct VoiceSettingsView: View {
                 Text("System voices").tag(TTSEngineKind.system)
             }
 
-            LabeledContent("Neural voice status") {
-                Text(neuralInstalled ? "Installed" : "Not installed")
-                    .foregroundColor(neuralInstalled ? .green : .orange)
-            }
-
-            if !neuralInstalled {
-                Text(engine == .neural
-                     ? "Pearl uses a system voice until the neural voice is installed."
-                     : "Neural voices sound more natural and run entirely on this Mac.")
-                    .font(.caption)
-                    .foregroundColor(.secondary)
-                installInstructions
-            }
+            NeuralVoiceInstallCard()
         }
-    }
-
-    private var installInstructions: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text("One-time setup, about 350 MB. Run this command in Terminal:")
-                .font(.caption)
-                .foregroundColor(.secondary)
-
-            if let command = NeuralTTSEngine.installCommand {
-                Text(command)
-                    .font(.system(.caption, design: .monospaced))
-                    .textSelection(.enabled)
-                    .padding(8)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(RoundedRectangle(cornerRadius: 6).fill(Color.secondary.opacity(0.12)))
-
-                HStack {
-                    Button("Copy Command") {
-                        copyToPasteboard(command)
-                    }
-                    .buttonStyle(.glass)
-                    .controlSize(.small)
-                    if !copyNotice.isEmpty {
-                        Text(copyNotice)
-                            .font(.caption)
-                            .foregroundColor(.secondary)
-                    }
-                    Spacer()
-                }
-            } else {
-                Text("The voice installer was not found in this build. Run scripts/install_voice.sh from the Pearl source repository.")
-                    .font(.caption)
-                    .foregroundColor(.secondary)
-            }
-        }
-        .padding(.vertical, 4)
     }
 
     // MARK: - Neural
 
     private var neuralSection: some View {
-        Section(header: Label("Neural voice", systemImage: "person.wave.2")) {
+        Section(header: Label("Neural Voice", systemImage: "person.wave.2")) {
             Picker("Voice", selection: $neuralVoice) {
                 ForEach(NeuralTTSEngine.voices) { voice in
                     Text(Self.neuralLabel(voice)).tag(voice.id)
@@ -135,13 +76,16 @@ struct VoiceSettingsView: View {
                 VoicePreferences.neuralVoiceIdentifier = newValue
             }
 
-            LabeledContent("Speaking rate") {
+            LabeledContent("Speaking Rate") {
                 HStack {
                     Slider(value: $neuralSpeed, in: 0.8...1.4, step: 0.05)
                         .frame(width: 180)
+                        .accessibilityLabel("Speaking rate")
+                        .accessibilityValue(String(format: "%.2f times normal", neuralSpeed))
                     Text(String(format: "%.2fx", neuralSpeed))
                         .monospacedDigit()
                         .frame(width: 48, alignment: .trailing)
+                        .accessibilityHidden(true)
                 }
             }
             .onChange(of: neuralSpeed) { _, newValue in
@@ -152,21 +96,21 @@ struct VoiceSettingsView: View {
                 Button("Preview Voice") {
                     SpeechSynthesizerService.shared.preview(voiceID: neuralVoice)
                 }
-                .buttonStyle(.glass)
-                .disabled(!neuralInstalled)
+                .buttonStyle(.bordered)
+                .disabled(!NeuralTTSEngine.isInstalled)
                 Spacer()
             }
 
             Text("Runs fully on this Mac after the one-time download. Nothing you say or hear leaves the device.")
                 .font(.caption)
-                .foregroundColor(.secondary)
+                .foregroundStyle(.secondary)
         }
     }
 
     // MARK: - System
 
     private var systemSection: some View {
-        Section(header: Label("System voice", systemImage: "waveform")) {
+        Section(header: Label("System Voice", systemImage: "waveform")) {
             Picker("Voice", selection: $systemVoice) {
                 Text("Automatic (best installed)").tag("")
                 ForEach(systemVoices) { voice in
@@ -185,7 +129,7 @@ struct VoiceSettingsView: View {
                         SpeechSynthesizerService.shared.preview(voiceID: id)
                     }
                 }
-                .buttonStyle(.glass)
+                .buttonStyle(.bordered)
                 .disabled(systemVoices.isEmpty)
                 Spacer()
             }
@@ -193,11 +137,11 @@ struct VoiceSettingsView: View {
             if !hasEnhancedVoice {
                 Text(SpeechSynthesizerService.premiumVoiceHint)
                     .font(.caption)
-                    .foregroundColor(.secondary)
+                    .foregroundStyle(.secondary)
                 Button("Open Spoken Content Settings…") {
                     openSpokenContentSettings()
                 }
-                .buttonStyle(.glass)
+                .buttonStyle(.bordered)
                 .controlSize(.small)
             }
         }
@@ -206,19 +150,12 @@ struct VoiceSettingsView: View {
     // MARK: - Helpers
 
     private func refresh() {
-        neuralInstalled = NeuralTTSEngine.isInstalled
         systemVoices = SpeechSynthesizerService.availableVoices(for: Locale.current.language.languageCode?.identifier)
     }
 
     /// True when at least one premium or enhanced voice is installed for the current language.
     private var hasEnhancedVoice: Bool {
         systemVoices.contains { $0.quality != "default" }
-    }
-
-    private func copyToPasteboard(_ text: String) {
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(text, forType: .string)
-        copyNotice = "Copied"
     }
 
     private func openSpokenContentSettings() {

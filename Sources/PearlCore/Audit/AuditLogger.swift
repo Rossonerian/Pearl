@@ -143,16 +143,8 @@ public actor AuditLogger {
         let nextSeq = currentSeq + 1
         let isoDate = ISO8601DateFormatter().string(from: Date())
         
-        // Redact potential secrets in args
-        var safeArgs: [String: String] = [:]
-        for (k, v) in args {
-            let sanitizedVal = KeychainService.redact(text: v)
-            if k.lowercased().contains("key") || k.lowercased().contains("secret") || k.lowercased().contains("token") || v.hasPrefix("sk-") {
-                safeArgs[k] = "[REDACTED]"
-            } else {
-                safeArgs[k] = sanitizedVal
-            }
-        }
+        // Secrets are replaced and free-text bodies truncated before hashing; titles, dates and targets are kept.
+        let safeArgs = AuditArgRedactor.redact(args)
         
         let hashString = AuditRecord.computeHash(
             seq: nextSeq,

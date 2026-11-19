@@ -30,21 +30,15 @@ public final class CreateMailDraftTool: PearlTool {
         }
         let body = args["body"] ?? ""
         
-        let safeTo = to
-            .replacingOccurrences(of: "\\", with: "\\\\")
-            .replacingOccurrences(of: "\"", with: "\\\"")
-        let safeSubject = subject
-            .replacingOccurrences(of: "\\", with: "\\\\")
-            .replacingOccurrences(of: "\"", with: "\\\"")
-        let safeBody = body
-            .replacingOccurrences(of: "\\", with: "\\\\")
-            .replacingOccurrences(of: "\"", with: "\\\"")
+        let safeTo = AppleScriptEscaper.quote(to)
+        let safeSubject = AppleScriptEscaper.quote(subject)
+        let safeBody = AppleScriptEscaper.quote(body)
         
         let script = """
         tell application "Mail"
-            set newMessage to make new outgoing message with properties {subject: "\(safeSubject)", content: "\(safeBody)" & linefeed, visible: true}
+            set newMessage to make new outgoing message with properties {subject: \(safeSubject), content: \(safeBody) & linefeed, visible: true}
             tell newMessage
-                make new to recipient at end of to recipients with properties {address: "\(safeTo)"}
+                make new to recipient at end of to recipients with properties {address: \(safeTo)}
             end tell
             activate
         end tell
@@ -111,21 +105,15 @@ public final class SendMailTool: PearlTool {
         }
         let body = args["body"] ?? ""
         
-        let safeTo = to
-            .replacingOccurrences(of: "\\", with: "\\\\")
-            .replacingOccurrences(of: "\"", with: "\\\"")
-        let safeSubject = subject
-            .replacingOccurrences(of: "\\", with: "\\\\")
-            .replacingOccurrences(of: "\"", with: "\\\"")
-        let safeBody = body
-            .replacingOccurrences(of: "\\", with: "\\\\")
-            .replacingOccurrences(of: "\"", with: "\\\"")
+        let safeTo = AppleScriptEscaper.quote(to)
+        let safeSubject = AppleScriptEscaper.quote(subject)
+        let safeBody = AppleScriptEscaper.quote(body)
         
         let script = """
         tell application "Mail"
-            set newMessage to make new outgoing message with properties {subject: "\(safeSubject)", content: "\(safeBody)" & linefeed, visible: false}
+            set newMessage to make new outgoing message with properties {subject: \(safeSubject), content: \(safeBody) & linefeed, visible: false}
             tell newMessage
-                make new to recipient at end of to recipients with properties {address: "\(safeTo)"}
+                make new to recipient at end of to recipients with properties {address: \(safeTo)}
             end tell
             send newMessage
         end tell

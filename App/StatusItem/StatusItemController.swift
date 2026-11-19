@@ -1,110 +1,126 @@
 import AppKit
 import PearlCore
 
+public extension Notification.Name {
+    /// Posted when the user picks "Stop Agent Task" in the menu bar. The agent controller should stop the running task.
+    static let pearlAgentStopRequested = Notification.Name("pearl.agent.stopRequested")
+}
+
+/// Menu bar item: Ask Pearl, agent stop, voice replies, mute, settings, setup guide, and quit.
 public final class StatusItemController: NSObject, NSMenuDelegate {
     private var statusItem: NSStatusItem?
-    private var personaMenuItems: [PersonaMode: NSMenuItem] = [:]
+    private var stopAgentItem: NSMenuItem?
+    private var speakItem: NSMenuItem?
+    private var muteItem: NSMenuItem?
+
     public var onToggleHUD: (() -> Void)?
     public var onSettingsRequested: (() -> Void)?
     public var onOnboardingRequested: (() -> Void)?
     public var onQuitRequested: (() -> Void)?
-    
+
     public func setup() {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         guard let button = statusItem?.button else { return }
-        
+
         let config = NSImage.SymbolConfiguration(pointSize: 13, weight: .medium)
         if let image = NSImage(systemSymbolName: "waveform.circle.fill", accessibilityDescription: "Pearl")?.withSymbolConfiguration(config) {
             button.image = image
         } else {
             button.title = "●"
         }
-        
+        button.toolTip = "Pearl \(PearlConfig.currentVersion)"
+
         let menu = NSMenu()
         menu.delegate = self
-        
-        let titleItem = NSMenuItem(title: "Pearl 3.3.0", action: nil, keyEquivalent: "")
-        titleItem.isEnabled = false
-        titleItem.image = NSImage(systemSymbolName: "waveform", accessibilityDescription: nil)
-        menu.addItem(titleItem)
-        
+
+        let askItem = makeItem("Ask Pearl…", symbol: "waveform.circle", action: #selector(toggleHUDClicked))
+        askItem.keyEquivalent = " "
+        askItem.keyEquivalentModifierMask = [.control, .option]
+        menu.addItem(askItem)
+
+        let stopItem = makeItem("Stop Agent Task", symbol: "stop.circle", action: #selector(stopAgentClicked))
+        stopItem.keyEquivalent = "."
+        stopItem.keyEquivalentModifierMask = [.control, .option]
+        stopItem.isHidden = true
+        stopAgentItem = stopItem
+        menu.addItem(stopItem)
+
+        let speak = makeItem("Speak Responses", symbol: "speaker.wave.2", action: #selector(toggleSpeakClicked))
+        speakItem = speak
+        menu.addItem(speak)
+
+        let mute = makeItem("Mute for 1 Hour", symbol: "speaker.slash", action: #selector(toggleMuteClicked))
+        muteItem = mute
+        menu.addItem(mute)
+
         menu.addItem(NSMenuItem.separator())
-        
-        let toggleItem = NSMenuItem(title: "Toggle HUD (⌃⌥Space)", action: #selector(toggleHUDClicked), keyEquivalent: "")
-        toggleItem.image = NSImage(systemSymbolName: "macwindow", accessibilityDescription: nil)
-        toggleItem.target = self
-        menu.addItem(toggleItem)
-        
-        // Persona Quick Switcher Submenu
-        let personaParent = NSMenuItem(title: "Persona", action: nil, keyEquivalent: "")
-        personaParent.image = NSImage(systemSymbolName: "person.wave.2", accessibilityDescription: nil)
-        let personaSubmenu = NSMenu()
-        personaMenuItems.removeAll()
-        for mode in PersonaMode.allCases {
-            let item = NSMenuItem(title: mode.displayName, action: #selector(personaSelected(_:)), keyEquivalent: "")
-            item.target = self
-            item.representedObject = mode.rawValue
-            item.toolTip = mode.description
-            item.state = (PersonaEngine.shared.activeMode == mode) ? .on : .off
-            personaSubmenu.addItem(item)
-            personaMenuItems[mode] = item
-        }
-        personaParent.submenu = personaSubmenu
-        menu.addItem(personaParent)
-        
-        menu.addItem(NSMenuItem.separator())
-        
-        let settingsItem = NSMenuItem(title: "Settings...", action: #selector(settingsClicked), keyEquivalent: ",")
-        settingsItem.image = NSImage(systemSymbolName: "gearshape", accessibilityDescription: nil)
-        settingsItem.target = self
+
+        let settingsItem = makeItem("Settings…", symbol: "gearshape", action: #selector(settingsClicked))
+        settingsItem.keyEquivalent = ","
         menu.addItem(settingsItem)
-        
-        let onboardingItem = NSMenuItem(title: "Setup Guide...", action: #selector(onboardingClicked), keyEquivalent: "")
-        onboardingItem.image = NSImage(systemSymbolName: "checklist", accessibilityDescription: nil)
-        onboardingItem.target = self
-        menu.addItem(onboardingItem)
-        
+
+        menu.addItem(makeItem("Setup Guide…", symbol: "checklist", action: #selector(onboardingClicked)))
+
         menu.addItem(NSMenuItem.separator())
-        
-        let quitItem = NSMenuItem(title: "Quit Pearl", action: #selector(quitClicked), keyEquivalent: "q")
-        quitItem.image = NSImage(systemSymbolName: "power", accessibilityDescription: nil)
-        quitItem.target = self
+
+        let quitItem = makeItem("Quit Pearl", symbol: "power", action: #selector(quitClicked))
+        quitItem.keyEquivalent = "q"
         menu.addItem(quitItem)
-        
+
         statusItem?.menu = menu
     }
-    
+
+    private func makeItem(_ title: String, symbol: String, action: Selector) -> NSMenuItem {
+        let item = NSMenuItem(title: title, action: action, keyEquivalent: "")
+        item.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
+        item.target = self
+        return item
+    }
+
     public func menuWillOpen(_ menu: NSMenu) {
-        let active = PersonaEngine.shared.activeMode
-        for (mode, item) in personaMenuItems {
-            item.state = (mode == active) ? .on : .off
+        // The menu is always opened on the main thread, so the main-actor agent state is safe to read here.
+        let agentRunning = MainActor.assumeIsolated { AgentController.shared?.isRunning ?? false }
+        stopAgentItem?.isHidden = !agentRunning
+
+        speakItem?.state = VoicePreferences.speakResponsesPreference ? .on : .off
+
+        if let until = VoicePreferences.muteUntil, VoicePreferences.isMuted {
+            muteItem?.title = "Unmute (muted until \(until.formatted(date: .omitted, time: .shortened)))"
+            muteItem?.image = NSImage(systemSymbolName: "speaker.wave.2", accessibilityDescription: nil)
+        } else {
+            muteItem?.title = "Mute for 1 Hour"
+            muteItem?.image = NSImage(systemSymbolName: "speaker.slash", accessibilityDescription: nil)
         }
     }
-    
-    @objc private func personaSelected(_ sender: NSMenuItem) {
-        guard let raw = sender.representedObject as? String,
-              let mode = PersonaMode(rawValue: raw) else { return }
-        PersonaEngine.shared.setMode(mode)
-        var config = PearlConfig.load()
-        config.activePersona = mode.rawValue
-        config.save()
-        for (itemMode, item) in personaMenuItems {
-            item.state = (itemMode == mode) ? .on : .off
-        }
-    }
-    
+
     @objc private func toggleHUDClicked() {
         onToggleHUD?()
     }
-    
+
+    @objc private func stopAgentClicked() {
+        NotificationCenter.default.post(name: .pearlAgentStopRequested, object: nil)
+    }
+
+    @objc private func toggleSpeakClicked() {
+        VoicePreferences.speakResponsesPreference.toggle()
+    }
+
+    @objc private func toggleMuteClicked() {
+        if VoicePreferences.isMuted {
+            VoicePreferences.unmute()
+        } else {
+            VoicePreferences.mute(for: 60 * 60)
+        }
+    }
+
     @objc private func settingsClicked() {
         onSettingsRequested?()
     }
-    
+
     @objc private func onboardingClicked() {
         onOnboardingRequested?()
     }
-    
+
     @objc private func quitClicked() {
         onQuitRequested?()
     }

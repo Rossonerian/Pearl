@@ -40,6 +40,22 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
     private var streamLatestText: String?
     private var streamLastUIPush: TimeInterval = 0
     private var streamFlushWork: DispatchWorkItem?
+    /// The in-flight turn's task. Cancelled by Escape, barge-in, a new query and the thinking watchdog.
+    private var turnTask: Task<Void, Never>?
+    /// "Still working on it…" after `thinkingProgressDelay`, and the give-up watchdog after `thinkingTimeout`.
+    private var thinkingProgressWork: DispatchWorkItem?
+    private var thinkingWatchdogWork: DispatchWorkItem?
+    /// Conversation session shared by a question and its follow-ups. A fresh question starts a new one.
+    private var hudSessionID = UUID().uuidString
+    /// True when the current or last turn came from the microphone, so its follow-up window listens too.
+    private var lastTurnWasVoice = false
+    /// Follow-up microphone: closes after `followUpNoSpeechTimeout` if no speech is heard.
+    private var followUpMicWork: DispatchWorkItem?
+    private var followUpSpeechHeard = false
+    private static let thinkingProgressDelay: TimeInterval = 6
+    private static let thinkingTimeout: TimeInterval = 45
+    private static let followUpWindowSeconds: TimeInterval = 8
+    private static let followUpNoSpeechTimeout: TimeInterval = 5
     private var lastAutomationRequestAt: Date?
     private static let automationRequestCooldown: TimeInterval = 30
     
@@ -114,6 +130,14 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         hudPanel.hudView.onSubmitTextQuery = { [weak self] text in
             self?.submitHUDTextQuery(text)
         }
+        // Escape: cancels the in-flight turn and speech, or asks before stopping an agent run.
+        hudPanel.onEscapePressed = { [weak self] in
+            self?.handleHUDEscape()
+        }
+        // Hiding the HUD (auto-leave, Escape, hotkey) also closes the microphone of a follow-up.
+        hudPanel.onHide = { [weak self] in
+            self?.handleHUDHidden()
+        }
         // macOS Services ("Ask Pearl", "Summarize with Pearl") from Info.plist NSServices.
         PearlServicesProvider.install(
             askPearl: { [weak self] prefill in
@@ -137,6 +161,21 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                 self.hudPanel.showPill(text: "Pearl standing by", thinking: false)
                 self.hudPanel.scheduleAutoLeave(after: 3.0, dismissOnAppSwitch: false)
             }
+        }
+
+        // 1b. Agent (v4): one run at a time, driven by the HUD plan card.
+        if let journal = try? AgentJournal() {
+            let hud = hudPanel!
+            MainActor.assumeIsolated {
+                AgentController.install(AgentController(hud: hud, journal: journal))
+            }
+            // Offer (never auto-resume) an unfinished run after the HUD has settled.
+            Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
+                await AgentController.shared?.offerUnfinishedRunOnLaunch()
+            }
+        } else {
+            NSLog("[Pearl] Agent journal unavailable; agent mode is off for this launch.")
         }
 
         // 2. Setup Menu Bar Status Item
@@ -169,15 +208,40 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
         CarbonHotkeyManager.shared.registerDefaultHotkey()
+        // Ctrl+Opt+. stops any agent task at once (KillSwitch + run stop).
+        CarbonHotkeyManager.shared.registerAgentKillHotkey {
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    if let agent = AgentController.shared {
+                        agent.emergencyStop()
+                    } else {
+                        KillSwitch.shared.trigger(reason: "Ctrl+Opt+. pressed")
+                    }
+                }
+            }
+        }
 
         // Push-to-talk capture failures surface on the HUD instead of being swallowed.
         PushToTalkController.shared.onCaptureFailed = { [weak self] _ in
             self?.hudPanel.showPill(text: "Microphone unavailable", thinking: false)
+            self?.hudPanel.scheduleAutoLeave(after: 3.0, dismissOnAppSwitch: true)
         }
 
         // 4. Register Native Typed Tools, Revalidate Folder Bookmarks & Bind Memory Provider
         registerNativeTools()
         AssistantPipeline.shared.memoryProvider = PearlMemoryProvider.shared
+        // Re-arm countdown timers that were running when Pearl last quit; overdue ones alert now.
+        // Fallback for timers whose OS notification is not armed (permission denied or still undecided):
+        // show the HUD and play a sound at the finish time.
+        TimerService.shared.onFallbackAlert = { timer in
+            DispatchQueue.main.async {
+                NSSound(named: NSSound.Name("Glass"))?.play()
+                let label = timer.label.isEmpty ? "Timer finished" : "\(timer.label) is done"
+                AppDelegate.shared?.hudPanel.showPill(text: label, thinking: false)
+                AppDelegate.shared?.hudPanel.scheduleAutoLeave(after: 6.0, dismissOnAppSwitch: false)
+            }
+        }
+        Task { await TimerService.shared.resumeIfNeeded() }
         
         // 5. Sync Login Item preference safely when running from a bundled .app
         if config.launchAtLoginEnabled && Bundle.main.bundleURL.pathExtension == "app" {
@@ -191,6 +255,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         VoicePreferences.applyToRuntime()
         voice.onLevel = { [weak self] level in
             self?.hudPanel.setVoiceLevel(Double(level))
+            self?.noteFollowUpSpeech(level)
         }
         voice.onFinal = { [weak self] transcript in
             self?.handleVoiceFinal(transcript)
@@ -213,10 +278,10 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                 if let pending = self.pendingAutoLeave {
                     self.pendingAutoLeave = nil
                     if pending.seconds > 0 {
-                        self.hudPanel.scheduleAutoLeave(after: pending.seconds, dismissOnAppSwitch: pending.dismissOnAppSwitch)
+                        self.beginFollowUp(seconds: max(Self.followUpWindowSeconds, pending.seconds), listen: self.lastTurnWasVoice)
                     }
-                } else if !self.hudPanel.hudView.isConfirmationActive && !self.hudPanel.hudView.isTextInputExpanded {
-                    self.hudPanel.scheduleAutoLeave(after: 4.0, dismissOnAppSwitch: true)
+                } else if !self.hudPanel.hudView.isConfirmationActive {
+                    self.beginFollowUp(seconds: Self.followUpWindowSeconds, listen: self.lastTurnWasVoice)
                 }
             }
         }
@@ -326,6 +391,13 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
     }
     
     private func toggleHUD() {
+        // While an agent task runs, the hotkey toggles its plan card and the "working" pill.
+        let handledByAgent = MainActor.assumeIsolated { () -> Bool in
+            guard let agent = AgentController.shared, agent.isRunning else { return false }
+            agent.toggleCollapsed()
+            return true
+        }
+        if handledByAgent { return }
         // Hotkey while Pearl is speaking or answering: barge in, stop speech and listen again.
         if SpeechSynthesizerService.shared.speaking || turnState == .responding {
             stopVoiceActivity()
@@ -354,30 +426,121 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             NSLog("[Pearl] Failed to start live speech: %@", error.localizedDescription)
             turnState = .idle
             hudPanel.showPill(text: "Microphone unavailable", thinking: false)
+            hudPanel.scheduleAutoLeave(after: 3.0, dismissOnAppSwitch: true)
         }
     }
-    
-    /// Stops listening and speech output and supersedes any response still streaming.
+
+    /// Stops listening and speech output, cancels the in-flight turn and supersedes any response still streaming.
     private func stopVoiceActivity() {
         responseGeneration += 1
+        turnTask?.cancel()
+        turnTask = nil
+        cancelThinkingTimers()
+        cancelFollowUpMic()
         voice.cancel()
         SpeechSynthesizerService.shared.stopPlayback()
         pendingAutoLeave = nil
         turnState = .idle
     }
-    
+
+    /// Escape on the HUD. An agent run asks "Stop the task?" first; otherwise the turn and speech stop and the HUD closes.
+    private func handleHUDEscape() {
+        let agentRunning = MainActor.assumeIsolated { AgentController.shared?.isRunning == true }
+        if agentRunning {
+            MainActor.assumeIsolated { AgentController.shared?.requestStopWithConfirmation() }
+            return
+        }
+        stopVoiceActivity()
+        AudioPipelineService.shared.enterStandby()
+        hudPanel.hidePill()
+    }
+
+    /// The HUD closed: release the microphone if a follow-up was listening.
+    private func handleHUDHidden() {
+        guard turnState == .listening else { return }
+        cancelFollowUpMic()
+        voice.cancel()
+        turnState = .idle
+    }
+
+    /// Follow-ups keep the current session; a fresh question starts a new one. Call before the turn starts.
+    private func sessionIDForNewTurn() -> String {
+        if !hudPanel.isFollowUpActive {
+            hudSessionID = UUID().uuidString
+        }
+        return hudSessionID
+    }
+
+    // MARK: - Follow-up window
+
+    /// After an answer, keeps the HUD open in the "Follow up…" state. Voice turns also open the microphone,
+    /// which closes again after a short silence.
+    private func beginFollowUp(seconds: TimeInterval, listen: Bool) {
+        guard turnState == .idle, !hudPanel.hasPendingConfirmation, !hudPanel.hudView.isTextInputExpanded else { return }
+        // Settings can turn the follow-up window off: the HUD then closes on the plain auto-leave timer.
+        guard VoicePreferences.followUpWindowEnabled else {
+            hudPanel.scheduleAutoLeave(after: seconds, dismissOnAppSwitch: true)
+            return
+        }
+        hudPanel.beginFollowUpWindow(seconds: seconds)
+        guard listen else { return }
+        startFollowUpMic()
+    }
+
+    private func startFollowUpMic() {
+        followUpSpeechHeard = false
+        turnState = .listening
+        do {
+            try voice.start()
+        } catch {
+            NSLog("[Pearl] Follow-up microphone unavailable: %@", error.localizedDescription)
+            turnState = .idle
+            return
+        }
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.turnState == .listening, !self.followUpSpeechHeard else { return }
+            self.followUpMicWork = nil
+            self.voice.cancel()
+            self.turnState = .idle
+        }
+        followUpMicWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.followUpNoSpeechTimeout, execute: work)
+    }
+
+    /// Speech in the follow-up microphone cancels its no-speech timeout, so the turn can finish.
+    private func noteFollowUpSpeech(_ level: Float) {
+        guard turnState == .listening, followUpMicWork != nil, level > 0.12 else { return }
+        followUpSpeechHeard = true
+        followUpMicWork?.cancel()
+        followUpMicWork = nil
+    }
+
+    private func cancelFollowUpMic() {
+        followUpMicWork?.cancel()
+        followUpMicWork = nil
+        followUpSpeechHeard = false
+    }
+
     // MARK: - Unified Voice & HUD Text Command Execution
-    
+
     public func submitHUDTextQuery(_ text: String, confirmed: Bool = false) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
-        
+
+        // A question from a running agent task takes the typed answer first.
+        let answeredByAgent = MainActor.assumeIsolated { AgentController.shared?.deliverTypedAnswer(trimmed) == true }
+        if answeredByAgent { return }
+
+        let sessionID = sessionIDForNewTurn()
         stopVoiceActivity()
         AudioPipelineService.shared.enterStandby()
-        
+
+        if routeToAgentIfNeeded(trimmed) { return }
+
         executeUtteranceOnHUD(
             trimmed,
             origin: .cli,
+            sessionID: sessionID,
             userConfirmed: confirmed,
             freshConfirmationArgs: nil
         )
@@ -401,15 +564,38 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
     private func handleVoiceUtterance(_ utterance: String) {
         let trimmed = utterance.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
-        
+
+        let answeredByAgent = MainActor.assumeIsolated { AgentController.shared?.deliverTypedAnswer(trimmed) == true }
+        if answeredByAgent {
+            turnState = .idle
+            return
+        }
+        if routeToAgentIfNeeded(trimmed) { return }
+
         executeUtteranceOnHUD(
             trimmed,
             origin: .voice,
+            sessionID: sessionIDForNewTurn(),
             userConfirmed: false,
             freshConfirmationArgs: nil
         )
     }
     
+    /// Starts an agent run when the deterministic router does not handle the utterance and it is a multi-step
+    /// device task. Returns true when the agent took it, so the chat pipeline is skipped.
+    private func routeToAgentIfNeeded(_ utterance: String) -> Bool {
+        guard AgentSettings.isEnabled else { return false }
+        guard AgentIntentDetector.isAgentTask(utterance) else { return false }
+        guard DeterministicRouter.shared.resolve(utterance: utterance) == nil else { return false }
+        let started = MainActor.assumeIsolated { () -> Bool in
+            guard let agent = AgentController.shared else { return false }
+            _ = agent.start(goal: utterance)
+            return true
+        }
+        if started { turnState = .idle }
+        return started
+    }
+
     private func executeUtteranceOnHUD(
         _ utterance: String,
         origin: RequestOrigin,
@@ -420,12 +606,16 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         responseGeneration += 1
         let generation = responseGeneration
         turnState = .thinking
+        lastTurnWasVoice = origin == .voice
         resetStreamState()
+        turnTask?.cancel()
+        cancelThinkingTimers()
         DispatchQueue.main.async { [weak self] in
             self?.hudPanel.showPill(text: "Thinking...", thinking: true)
         }
-        
-        Task { [weak self] in
+        armThinkingTimers(generation: generation)
+
+        turnTask = Task { [weak self] in
             guard let self = self else { return }
             let request = AssistantRequest(
                 utterance: utterance,
@@ -442,12 +632,16 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                     }
                 }
             }
-            
+
             await MainActor.run {
                 guard generation == self.responseGeneration else { return }
+                self.cancelThinkingTimers()
                 self.streamFlushWork?.cancel()
                 self.streamFlushWork = nil
                 self.streamLatestText = nil
+                // The turn is over before its answer is shown, so the follow-up window may start listening.
+                self.turnState = .idle
+                self.turnTask = nil
                 self.presentResponseOnHUD(
                     utterance: utterance,
                     response: response,
@@ -461,11 +655,44 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                     SpeechSynthesizerService.shared.finishStreaming()
                 }
                 self.streamSpeaking = false
-                self.turnState = .idle
             }
         }
     }
     
+    // MARK: - Thinking progress and watchdog
+
+    /// While a turn is thinking: "Still working on it…" after 6 s, and after 45 s the turn is given up.
+    /// Giving up supersedes the turn, so a late answer is dropped.
+    private func armThinkingTimers(generation: Int) {
+        let progress = DispatchWorkItem { [weak self] in
+            guard let self, generation == self.responseGeneration, self.turnState == .thinking else { return }
+            self.hudPanel.showPill(text: "Still working on it…", thinking: true)
+        }
+        thinkingProgressWork = progress
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.thinkingProgressDelay, execute: progress)
+
+        let watchdog = DispatchWorkItem { [weak self] in
+            guard let self, generation == self.responseGeneration, self.turnState == .thinking else { return }
+            self.responseGeneration += 1
+            self.turnTask?.cancel()
+            self.turnTask = nil
+            self.cancelThinkingTimers()
+            self.resetStreamState()
+            self.turnState = .idle
+            self.hudPanel.showPill(text: "That took too long — try again or rephrase.", thinking: false)
+            self.hudPanel.scheduleAutoLeave(after: 8.0, dismissOnAppSwitch: true)
+        }
+        thinkingWatchdogWork = watchdog
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.thinkingTimeout, execute: watchdog)
+    }
+
+    private func cancelThinkingTimers() {
+        thinkingProgressWork?.cancel()
+        thinkingProgressWork = nil
+        thinkingWatchdogWork?.cancel()
+        thinkingWatchdogWork = nil
+    }
+
     // MARK: - Streaming response
 
     private func resetStreamState() {
@@ -548,7 +775,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         
         let decision = response.outputDecision ?? OutputDirector.shared.decide(
             responseText: response.responseText,
-            speechText: response.speechText,
+            speechText: response.spokenText ?? response.speechText,
             origin: origin,
             requiresConfirmation: isConfirmation
         )
@@ -617,9 +844,10 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                 )
                 SpeechSynthesizerService.shared.speak(text: spoken)
             } else {
-                hudPanel.scheduleAutoLeave(
-                    after: effectiveLeaveSeconds,
-                    dismissOnAppSwitch: decision.dismissOnAppSwitch
+                // Typed or silent answer: the follow-up window stays open, and voice turns also listen.
+                beginFollowUp(
+                    seconds: max(Self.followUpWindowSeconds, effectiveLeaveSeconds),
+                    listen: origin == .voice
                 )
             }
         }
@@ -683,11 +911,12 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
     private func openSettings() {
         if settingsWindow == nil {
             let window = NSWindow(
-                contentRect: NSRect(x: 0, y: 0, width: 600, height: 520),
+                contentRect: NSRect(x: 0, y: 0, width: 680, height: 640),
                 styleMask: [.titled, .closable, .miniaturizable, .resizable],
                 backing: .buffered,
                 defer: false
             )
+            window.contentMinSize = NSSize(width: 640, height: 560)
             window.center()
             window.title = "Pearl Settings"
             window.contentView = NSHostingView(rootView: SettingsView())
@@ -701,11 +930,12 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
     private func openOnboarding() {
         if onboardingWindow == nil {
             let window = NSWindow(
-                contentRect: NSRect(x: 0, y: 0, width: 580, height: 480),
+                contentRect: NSRect(x: 0, y: 0, width: 620, height: 540),
                 styleMask: [.titled, .closable],
                 backing: .buffered,
                 defer: false
             )
+            window.contentMinSize = NSSize(width: 620, height: 540)
             window.center()
             window.title = "Welcome to Pearl"
             let view = OnboardingView(onFinish: { [weak self] in
@@ -714,6 +944,17 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             })
             window.contentView = NSHostingView(rootView: view)
             window.isReleasedWhenClosed = false
+            // Closing the window (Finish or the close button) saves pending choices, then announces the close.
+            NotificationCenter.default.addObserver(
+                forName: NSWindow.willCloseNotification,
+                object: window,
+                queue: .main
+            ) { _ in
+                MainActor.assumeIsolated {
+                    OnboardingViewModel.shared.saveIfNeeded()
+                    NotificationCenter.default.post(name: .pearlOnboardingClosed, object: nil)
+                }
+            }
             onboardingWindow = window
         }
         onboardingWindow?.makeKeyAndOrderFront(nil)
@@ -811,6 +1052,28 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                 )
             }
             
+        case "agent_start":
+            let goal = (req.arguments?["goal"] ?? req.arguments?["query"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let outcome = await MainActor.run { () -> String? in
+                AgentController.shared?.start(goal: goal)
+            }
+            responseMessage = outcome ?? "Agent mode is not available."
+            isSuccess = outcome != nil && (outcome?.hasPrefix("Started") == true || outcome?.hasPrefix("A task is already") == true)
+            responseData["status"] = await MainActor.run { AgentController.shared?.statusDescription ?? "unavailable" }
+
+        case "agent_stop":
+            let outcome = await MainActor.run { () -> String in
+                guard let agent = AgentController.shared, agent.isRunning else { return "No task is running." }
+                agent.stop()
+                return "Stopping the current task."
+            }
+            responseMessage = outcome
+            responseData["status"] = await MainActor.run { AgentController.shared?.statusDescription ?? "unavailable" }
+
+        case "agent_status":
+            responseMessage = await MainActor.run { AgentController.shared?.statusDescription ?? "unavailable" }
+            responseData["status"] = responseMessage
+
         case "tools":
             let result = handleToolsIPC(arguments: req.arguments)
             isSuccess = result.success

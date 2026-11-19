@@ -183,7 +183,7 @@ public final class UseRecipeTool: PearlTool {
     public let description = "Render a parameterized Markdown recipe by substituting {{variables}}, list recipes, or compile one into a reviewable skill proposal"
     public let tier = ToolTier.t0Observe
     public let requiredTCC: [TCCService] = []
-    public let isReversible = false
+    public let isReversible = true
 
     public var argumentDescriptors: [ToolArgumentDescriptor] {
         return [
@@ -300,7 +300,7 @@ public final class SearchSkillCatalogTool: PearlTool {
     public let description = "Search Pearl's built-in 16-blueprint skill catalog by keyword/category and list matching local skills"
     public let tier = ToolTier.t0Observe
     public let requiredTCC: [TCCService] = []
-    public let isReversible = false
+    public let isReversible = true
 
     public var argumentDescriptors: [ToolArgumentDescriptor] {
         return [

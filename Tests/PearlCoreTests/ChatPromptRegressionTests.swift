@@ -75,11 +75,14 @@ final class ChatPromptRegressionTests: XCTestCase {
             utterance: "what time is it",
             now: fixed
         ) ?? ""
-        XCTAssertTrue(turnContext.hasPrefix("Current local time: "))
+        XCTAssertTrue(turnContext.hasPrefix("Now: "))
+        XCTAssertTrue(turnContext.contains("2024"), "The Now line carries today's date")
         XCTAssertFalse(turnContext.lowercased().contains("volume"))
     }
 
-    func testJokeTurnWithoutMemoryAddsNothing() {
-        XCTAssertNil(AssistantPipeline.assembleTurnContext(memorySection: nil, utterance: "tell me a one line joke"))
+    func testJokeTurnWithoutMemoryCarriesOnlyTheNowLine() {
+        let turnContext = AssistantPipeline.assembleTurnContext(memorySection: nil, utterance: "tell me a one line joke")
+        XCTAssertTrue(turnContext?.hasPrefix("Now: ") ?? false, "Every model turn carries the current date")
+        XCTAssertFalse(turnContext?.contains("Relevant Memory") ?? true)
     }
 }

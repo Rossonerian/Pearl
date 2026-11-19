@@ -175,14 +175,16 @@ public final class ModelToolExecutor: Sendable {
                     try await self.policyEngine.execute(tool: tool, args: call.arguments, context: effectiveContext)
                 }
                 results.append(result)
-                messages.append(result.message)
                 if result.success {
                     succeededCount += 1
+                    messages.append(result.message)
+                } else {
+                    messages.append(ErrorPhrasebook.message(for: result, toolName: tool.name))
                 }
             } catch {
                 let failure = ToolResult(
                     success: false,
-                    message: "Tool '\(tool.name)' failed: \(error.localizedDescription)",
+                    message: ErrorPhrasebook.message(forThrown: error, toolName: tool.name),
                     trust: context.trustState
                 )
                 results.append(failure)

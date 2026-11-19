@@ -59,12 +59,16 @@ public struct AssistantResponse: Sendable {
     public let confirmationArguments: [String: String]?
     public let confirmationReason: String?
     public let needsClarification: Bool
-    
+    /// Full standalone sentence for text-to-speech. `responseText` stays the concise on-screen line.
+    /// Nil means TTS should read `responseText`.
+    public let spokenText: String?
+
     public init(
         id: String,
         success: Bool,
         responseText: String,
         speechText: String? = nil,
+        spokenText: String? = nil,
         badge: HUDTurnBadge,
         latencyMs: Double,
         toolResults: [ToolResult] = [],
@@ -80,6 +84,7 @@ public struct AssistantResponse: Sendable {
         self.success = success
         self.responseText = responseText
         self.speechText = speechText ?? responseText
+        self.spokenText = spokenText
         self.badge = badge
         self.latencyMs = latencyMs
         self.toolResults = toolResults
@@ -122,6 +127,8 @@ public final class AssistantPipeline: @unchecked Sendable {
     private let fallbackChain: FallbackChain
     public let sessionManager: SessionManager
     public let referenceResolver: ContextReferenceResolver
+    /// One offer per session, kept for 60 s. A "yes" re-runs it; any other utterance drops it.
+    public let pendingOffers = PendingOfferStore()
     
     private let lock = NSLock()
     private var _memoryProvider: (any MemoryContextProvider)?
@@ -240,20 +247,37 @@ public final class AssistantPipeline: @unchecked Sendable {
             )
         }
         
+        // 2b. Pending offer: a "yes" runs the offer Pearl made last turn; any other utterance drops it.
+        if let pending = pendingOffers.take(sessionID: request.sessionID),
+           OfferReplyClassifier.isAcceptance(trimmed) {
+            let accepted = AssistantRequest(
+                id: request.id,
+                utterance: pending.proposal.request,
+                origin: request.origin,
+                sessionID: request.sessionID,
+                userConfirmed: false,
+                forceEscalation: request.forceEscalation,
+                clientTaintState: request.clientTaintState
+            )
+            return await processCore(request: accepted, elapsedMs: elapsedMs, onPartial: onPartial)
+        }
+
         // 3. Establish provenance and trust
         let isTrustedOrigin = (request.origin == .voice || request.origin == .cli)
         let effectiveTrust: TrustLevel = (isTrustedOrigin && !request.clientTaintState.isTainted) ? .trusted : .untrusted
         
         // 4. Resolve cancellation and negation
         let lower = trimmed.lowercased()
-        let negationPatterns = ["don't", "dont", "do not", "never mind", "cancel that", "cancel it", "abort", "ignore that", "stop"]
+        // "stop", "abort" and "cancel that" are global stops only as the whole utterance (KillSwitchPhrase).
+        let negationPatterns = ["don't", "dont", "do not", "never mind", "cancel it", "ignore that"]
         let isExactCancel = (lower == "cancel" || lower == "no" || lower == "nope")
+        let isGlobalStop = KillSwitchPhrase.isGlobalStop(trimmed)
         let isMatchedNegation = negationPatterns.contains { neg in
             lower == neg || lower.hasPrefix(neg + " ") || lower.hasSuffix(" " + neg) || lower.contains(" " + neg + " ")
         }
-        if isExactCancel || isMatchedNegation {
+        if isExactCancel || isGlobalStop || isMatchedNegation {
             await sessionManager.clearPendingClarification(sessionID: request.sessionID)
-            if lower.contains("abort") || lower.contains("stop") || lower.contains("cancel that") {
+            if isGlobalStop {
                 KillSwitch.shared.trigger(reason: "User verbal cancellation: '\(trimmed)'")
             }
             let resp = "Action cancelled."
@@ -533,7 +557,7 @@ public final class AssistantPipeline: @unchecked Sendable {
                     )
                 } catch {
                     return finalizeResponse(
-                        text: "Multi-step execution failed: \(error.localizedDescription)",
+                        text: ErrorPhrasebook.message(forThrown: error, toolName: intent.toolName),
                         request: request,
                         badge: HUDTurnBadge(label: "error", provider: "PlanExecutor", modelID: intent.toolName, isLocal: true),
                         latencyMs: elapsedMs(),
@@ -585,8 +609,11 @@ public final class AssistantPipeline: @unchecked Sendable {
                         toolRes.message.localizedCaseInsensitiveContains("confirmation required") ||
                         toolRes.message.localizedCaseInsensitiveContains("user confirmation required")
                     )
+                    let shownMessage = (toolRes.success || isConfirmation)
+                        ? toolRes.message
+                        : ErrorPhrasebook.message(for: toolRes, toolName: intent.toolName)
                     return finalizeResponse(
-                        text: toolRes.message,
+                        text: shownMessage,
                         request: request,
                         badge: badge,
                         latencyMs: duration,
@@ -599,7 +626,7 @@ public final class AssistantPipeline: @unchecked Sendable {
                     )
                 } catch {
                     let duration = elapsedMs()
-                    let errorMsg = "Execution error: \(error.localizedDescription)"
+                    let errorMsg = ErrorPhrasebook.message(forThrown: error, toolName: intent.toolName)
                     let errorTurn = ConversationTurn(
                         turnId: UUID(),
                         timestamp: Date(),
@@ -621,10 +648,7 @@ public final class AssistantPipeline: @unchecked Sendable {
                     )
                 }
             } else {
-                let metaExists = CentralToolCatalog.shared.metadata(for: intent.toolName) != nil
-                let msg = metaExists
-                    ? "Tool '\(intent.toolName)' is defined in catalog metadata but not implemented or registered at runtime."
-                    : "Tool '\(intent.toolName)' is not registered."
+                let msg = ErrorPhrasebook.phrase(for: .notRegistered(tool: intent.toolName))
                 return finalizeResponse(
                     text: msg,
                     request: request,
@@ -649,6 +673,26 @@ public final class AssistantPipeline: @unchecked Sendable {
         
         mark("routing")
 
+        // 6.5. Personal data (calendar, reminders, "my day") is answered only from list-tool results, never by the model.
+        if let personalKind = PersonalDataGrounding.kind(for: effectiveUtterance) {
+            return await groundedPersonalAnswer(
+                personalKind,
+                request: request,
+                effectiveTrust: effectiveTrust,
+                elapsedMs: elapsedMs
+            )
+        }
+
+        // 6.6. Live data the device cannot reach offline gets an instant, honest refusal with no model call.
+        if let refusal = TurnGuards.offlineRefusal(for: effectiveUtterance) {
+            return finalizeResponse(
+                text: refusal,
+                request: request,
+                badge: HUDTurnBadge(label: "offline", provider: "Deterministic", modelID: "live-data-guard", isLocal: true),
+                latencyMs: elapsedMs()
+            )
+        }
+
         // 7. Dynamic Context Assembly & Memory Retrieval
         var memorySection: String? = nil
         if let provider = memoryProvider {
@@ -665,18 +709,22 @@ public final class AssistantPipeline: @unchecked Sendable {
         let turnContext = Self.assembleTurnContext(memorySection: memorySection, utterance: effectiveUtterance)
 
         let boundedHistory = await sessionManager.getBoundedHistory(sessionID: request.sessionID)
+        // No tool runs before generation on this path, so a streamed action claim is held back until the guarded final text.
+        let claimGate = onPartial.map { forward in ActionClaimGuard.PartialGate(forward: forward) }
         let modelContext = ModelExecutionContext(
             systemPrompt: systemPrompt,
             trustState: effectiveTrust,
             forceEscalation: request.forceEscalation,
             conversationHistory: boundedHistory,
             sessionID: request.sessionID,
-            onPartial: onPartial,
+            onPartial: claimGate.map { gate -> @Sendable (String) -> Void in { gate.push(accumulated: $0) } },
             turnContext: turnContext
         )
 
         // 8. Fallback Route: Model Inference with ModelToolExecutor
-        let modelRes = await fallbackChain.process(utterance: effectiveUtterance, context: modelContext)
+        let rawModelRes = await fallbackChain.process(utterance: effectiveUtterance, context: modelContext)
+        // Model-proposed dates such as "2025-03-04" for "today" are corrected to the current date.
+        let modelRes = TurnGuards.correctDates(in: rawModelRes, utterance: effectiveUtterance)
         mark("model")
         
         // 9 & 10 & 11. Execute Model-Generated Tool Calls if present
@@ -766,7 +814,13 @@ public final class AssistantPipeline: @unchecked Sendable {
             )
             
             mark("tools")
-            let finalMessage = summary.synthesizedMessage.isEmpty ? modelRes.content : summary.synthesizedMessage
+            // Model prose is only shown when no tool produced a message; it must not claim an action no tool confirmed.
+            let proseOffer = summary.synthesizedMessage.isEmpty
+                ? ActionClaimGuard.offerProposal(reply: modelRes.content, utterance: effectiveUtterance, toolSucceeded: summary.toolCallsSucceeded > 0)
+                : nil
+            let finalMessage = summary.synthesizedMessage.isEmpty
+                ? ActionClaimGuard.check(reply: modelRes.content, utterance: effectiveUtterance, toolSucceeded: summary.toolCallsSucceeded > 0)
+                : summary.synthesizedMessage
             let duration = elapsedMs()
             let toolRecords = summary.results.enumerated().map { (idx, res) in
                 let call = idx < modelRes.toolCalls.count ? modelRes.toolCalls[idx] : nil
@@ -813,7 +867,8 @@ public final class AssistantPipeline: @unchecked Sendable {
                 toolResults: summary.results,
                 confirmationToolName: confirmCall?.toolName,
                 confirmationArguments: confirmCall?.arguments,
-                confirmationReason: confirmMsg
+                confirmationReason: confirmMsg,
+                offer: proseOffer
             )
         }
         
@@ -822,6 +877,13 @@ public final class AssistantPipeline: @unchecked Sendable {
         if !isOfflineFallback {
             await memoryProvider?.proposePreferenceIfApplicable(utterance: trimmed, trust: effectiveTrust)
         }
+        // No tool ran this turn, so any claimed action in the prose is replaced with an honest offer.
+        let answer = isOfflineFallback
+            ? modelRes.content
+            : ActionClaimGuard.check(reply: modelRes.content, utterance: effectiveUtterance, toolSucceeded: false)
+        let answerOffer = isOfflineFallback
+            ? nil
+            : ActionClaimGuard.offerProposal(reply: modelRes.content, utterance: effectiveUtterance, toolSucceeded: false)
         let duration = elapsedMs()
         let turn = ConversationTurn(
             turnId: UUID(),
@@ -830,23 +892,24 @@ public final class AssistantPipeline: @unchecked Sendable {
             cleanedInput: effectiveUtterance,
             resolvedIntent: nil,
             toolInvocations: [],
-            assistantResponse: modelRes.content,
+            assistantResponse: answer,
             tokenUsage: modelRes.usage,
             latencyMs: duration
         )
         await sessionManager.recordTurn(turn, sessionID: request.sessionID)
-        
+
         let isConfirmation = !isOfflineFallback && (
-            modelRes.content.localizedCaseInsensitiveContains("confirmation required") ||
-            modelRes.content.localizedCaseInsensitiveContains("user confirmation required")
+            answer.localizedCaseInsensitiveContains("confirmation required") ||
+            answer.localizedCaseInsensitiveContains("user confirmation required")
         )
         return finalizeResponse(
-            text: modelRes.content,
+            text: answer,
             request: request,
             badge: modelRes.badge,
             latencyMs: duration,
             success: !isOfflineFallback,
-            isConfirmation: isConfirmation
+            isConfirmation: isConfirmation,
+            offer: answerOffer
         )
     }
     
@@ -1044,7 +1107,7 @@ public final class AssistantPipeline: @unchecked Sendable {
             )
         } catch {
             return finalizeResponse(
-                text: "Skill execution failed: \(error.localizedDescription)",
+                text: ErrorPhrasebook.message(forThrown: error, toolName: "skill \(skill.name)"),
                 request: request,
                 badge: HUDTurnBadge(label: "error", provider: "SkillEngine", modelID: skill.name, isLocal: true),
                 latencyMs: elapsedMs(),
@@ -1202,7 +1265,8 @@ public final class AssistantPipeline: @unchecked Sendable {
     /// local time when the utterance asks for it. Returns nil when there is nothing to add.
     static func assembleTurnContext(memorySection: String?, utterance: String, now: Date = Date()) -> String? {
         let words = wordSet(utterance)
-        var parts: [String] = []
+        // Every model turn carries today's date and time, so relative dates in the reply or in tool arguments are anchored.
+        var parts: [String] = [TurnGuards.nowLine(now)]
 
         if let memorySection {
             let deviceRelevant = !words.isDisjoint(with: deviceStateCues)
@@ -1214,11 +1278,79 @@ public final class AssistantPipeline: @unchecked Sendable {
             if !trimmed.isEmpty { parts.append(trimmed) }
         }
 
-        if !words.isDisjoint(with: clockCues) {
-            parts.append("Current local time: \(now.formatted(date: .complete, time: .shortened)).")
+        return parts.joined(separator: "\n\n")
+    }
+
+    /// Answers personal-data questions from list tools only. Tool output is passed through verbatim;
+    /// a failed read names the cause and the fix.
+    private func groundedPersonalAnswer(
+        _ kind: PersonalDataKind,
+        request: AssistantRequest,
+        effectiveTrust: TrustLevel,
+        elapsedMs: () -> Double
+    ) async -> AssistantResponse {
+        let context = ToolExecutionContext(
+            trustState: effectiveTrust,
+            userConfirmed: false,
+            providerIsLocal: true,
+            taintState: request.clientTaintState,
+            freshConfirmationArgs: nil
+        )
+        var sections: [String] = []
+        var failures: [String] = []
+        var results: [ToolResult] = []
+        var records: [ToolExecutionRecord] = []
+
+        for call in kind.toolCalls {
+            guard let tool = lookupTool(named: call.name) else {
+                failures.append(ErrorPhrasebook.phrase(for: .notRegistered(tool: call.name)))
+                continue
+            }
+            do {
+                let result = try await policyEngine.execute(tool: tool, args: call.arguments, context: context)
+                results.append(result)
+                records.append(ToolExecutionRecord(
+                    toolName: call.name,
+                    arguments: call.arguments,
+                    success: result.success,
+                    resultMessage: result.message,
+                    durationMs: 0
+                ))
+                if result.success && result.message.localizedCaseInsensitiveContains("permission not granted"),
+                   let app = ErrorPhrasebook.appName(forTool: call.name) {
+                    failures.append(ErrorPhrasebook.phrase(for: .permissionDenied(app: app)))
+                } else if result.success {
+                    sections.append(result.message)
+                } else {
+                    failures.append(ErrorPhrasebook.message(for: result, toolName: call.name))
+                }
+            } catch {
+                failures.append(ErrorPhrasebook.message(forThrown: error, toolName: call.name))
+            }
         }
 
-        return parts.isEmpty ? nil : parts.joined(separator: "\n\n")
+        let text = (sections + failures).joined(separator: "\n\n")
+        let duration = elapsedMs()
+        let turn = ConversationTurn(
+            turnId: UUID(),
+            timestamp: Date(),
+            rawInput: request.utterance,
+            cleanedInput: request.utterance,
+            resolvedIntent: nil,
+            toolInvocations: records,
+            assistantResponse: text,
+            tokenUsage: nil,
+            latencyMs: duration
+        )
+        await sessionManager.recordTurn(turn, sessionID: request.sessionID)
+        return finalizeResponse(
+            text: text,
+            request: request,
+            badge: HUDTurnBadge(label: "grounded", provider: "Deterministic", modelID: "tool-data", isLocal: true),
+            latencyMs: duration,
+            success: failures.isEmpty,
+            toolResults: results
+        )
     }
 
     private func finalizeResponse(
@@ -1233,15 +1365,22 @@ public final class AssistantPipeline: @unchecked Sendable {
         confirmationToolName: String? = nil,
         confirmationArguments: [String: String]? = nil,
         confirmationReason: String? = nil,
-        needsClarification: Bool = false
+        needsClarification: Bool = false,
+        offer: OfferProposal? = nil
     ) -> AssistantResponse {
         let decorated = PersonaEngine.shared.decorateResponse(
             text,
             isActionSuccess: success,
             isConfirmationOrJSON: isConfirmation || needsClarification
         )
+        // An offer from the reply itself, or from a tool result, is pending until the user answers it.
+        if let proposal = offer ?? toolResults.lazy.compactMap(\.offer).first {
+            pendingOffers.set(proposal, sessionID: request.sessionID)
+        }
+        let spokenSource = TurnGuards.spokenText(for: text)
         let decision = OutputDirector.shared.decide(
             responseText: decorated,
+            speechText: spokenSource,
             origin: request.origin,
             isError: !success && !isConfirmation,
             requiresConfirmation: isConfirmation
@@ -1251,6 +1390,7 @@ public final class AssistantPipeline: @unchecked Sendable {
             success: success,
             responseText: decorated,
             speechText: decision.spokenText ?? "",
+            spokenText: spokenSource,
             badge: badge,
             latencyMs: latencyMs,
             toolResults: toolResults,

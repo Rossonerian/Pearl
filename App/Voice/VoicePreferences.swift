@@ -9,6 +9,9 @@ enum VoicePreferences {
     static let preferredVoiceKey = "pearl.voice.preferredIdentifier"
     static let cuesKey = "pearl.voice.cues"
     static let speakResponsesKey = "pearl.voice.speakResponses"
+    static let captionsKey = "pearl.voice.captions"
+    static let followUpKey = "pearl.voice.followUpWindow"
+    static let muteUntilKey = "pearl.voice.muteUntil"
 
     /// Reply engine. When nothing is stored, neural is used if it is installed and system voices otherwise.
     static var engine: TTSEngineKind {
@@ -69,10 +72,53 @@ enum VoicePreferences {
         }
     }
 
-    /// Read voice answers aloud. Defaults to on.
-    static var speakResponses: Bool {
+    /// The saved "Speak responses" choice, ignoring any temporary mute. Defaults to on.
+    static var speakResponsesPreference: Bool {
         get { UserDefaults.standard.object(forKey: speakResponsesKey) as? Bool ?? true }
         set { UserDefaults.standard.set(newValue, forKey: speakResponsesKey) }
+    }
+
+    /// Whether answers are spoken right now: the saved choice, unless Pearl is temporarily muted.
+    static var speakResponses: Bool {
+        get { speakResponsesPreference && !isMuted }
+        set { speakResponsesPreference = newValue }
+    }
+
+    /// Show spoken replies as captions in the HUD. Defaults to on.
+    static var captionsEnabled: Bool {
+        get { UserDefaults.standard.object(forKey: captionsKey) as? Bool ?? true }
+        set { UserDefaults.standard.set(newValue, forKey: captionsKey) }
+    }
+
+    /// Keep listening briefly after an answer so the next question needs no hotkey. Defaults to on.
+    static var followUpWindowEnabled: Bool {
+        get { UserDefaults.standard.object(forKey: followUpKey) as? Bool ?? true }
+        set { UserDefaults.standard.set(newValue, forKey: followUpKey) }
+    }
+
+    /// End of a temporary mute, or nil when Pearl is not muted.
+    static var muteUntil: Date? {
+        get { UserDefaults.standard.object(forKey: muteUntilKey) as? Date }
+        set {
+            if let newValue {
+                UserDefaults.standard.set(newValue, forKey: muteUntilKey)
+            } else {
+                UserDefaults.standard.removeObject(forKey: muteUntilKey)
+            }
+        }
+    }
+
+    static var isMuted: Bool {
+        (muteUntil ?? .distantPast) > Date()
+    }
+
+    /// Stops spoken replies for the given interval without changing the saved "Speak responses" choice.
+    static func mute(for interval: TimeInterval) {
+        muteUntil = Date().addingTimeInterval(interval)
+    }
+
+    static func unmute() {
+        muteUntil = nil
     }
 
     /// Pushes the stored choices into the runtime. Call once at launch.

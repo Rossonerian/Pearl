@@ -74,6 +74,8 @@ public struct ToolResult: Sendable {
     public let undoAction: (@Sendable () async throws -> Void)?
     public let errorCode: PearlToolErrorCode?
     public let canonicalPath: String?
+    /// A follow-up Pearl offers in its reply ("want me to ...?"). Pending for 60 s; a "yes" runs it.
+    public let offer: OfferProposal?
     
     public init(
         success: Bool,
@@ -81,7 +83,8 @@ public struct ToolResult: Sendable {
         trust: TrustLevel = .trusted,
         undoAction: (@Sendable () async throws -> Void)? = nil,
         errorCode: PearlToolErrorCode? = nil,
-        canonicalPath: String? = nil
+        canonicalPath: String? = nil,
+        offer: OfferProposal? = nil
     ) {
         self.success = success
         self.message = message
@@ -89,6 +92,7 @@ public struct ToolResult: Sendable {
         self.undoAction = undoAction
         self.errorCode = errorCode
         self.canonicalPath = canonicalPath
+        self.offer = offer
     }
 }
 

@@ -226,7 +226,7 @@ func printUsage() {
     print("""
     Pearl CLI (v\(PearlConfig.currentVersion))
     Usage:
-      pearl ask <query>                         Send natural-language command or query to Pearl
+      pearl ask <query> [--session <id>]        Send natural-language command or query to Pearl
       pearl "<command>"                         Shorthand for `pearl ask "<command>"`
       pearl tools list [--json]                 List live registered tools, tiers, and surface exposure
       pearl tools inspect <name> [--json]       Inspect schema, arguments, TCC, tier, and registration
@@ -259,6 +259,7 @@ func printUsage() {
       pearl --version | -v                      Show Pearl CLI version
 
     Flags:
+      --session <id>  Keep follow-ups in one conversation (used by ask and the default command)
       --confirm, -y   Pre-approve tasks delete (in-process). Ignored by `ask`: confirmations for
                       running Pearl happen in the HUD; offline, interactive terminals prompt "Confirm execution? [y/N]: "
     """)
@@ -719,7 +720,21 @@ func warnIfAskConfirmIgnored(_ hasFlag: Bool) {
     FileHandle.standardError.write(Data("Note: confirmations happen in the Pearl HUD; --confirm is ignored for ask.\n".utf8))
 }
 
-func executeUtteranceCommand(utterance: String) -> Int32 {
+/// Prints usage for `pearl ask`, including the `--session` flag used to test follow-ups.
+func printAskUsage() {
+    print("""
+    Usage: pearl ask <command> [--session <id>]
+      Sends a natural-language command or question to Pearl.
+
+    Options:
+      --session <id>   Keep follow-ups in one conversation. Use the same id for each turn, e.g.
+                       pearl ask --session demo "set a timer for 1 minute"
+                       pearl ask --session demo "how much time is left on my timer"
+      --confirm, -y    Ignored by ask. Confirmations happen in the Pearl HUD.
+    """)
+}
+
+func executeUtteranceCommand(utterance: String, sessionID: String = "default") -> Int32 {
     let trimmed = utterance.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !trimmed.isEmpty else {
         print("Usage: pearl ask <command>")
@@ -732,7 +747,8 @@ func executeUtteranceCommand(utterance: String) -> Int32 {
         command: "execute",
         args: [
             "query": trimmed,
-            "origin": RequestOrigin.cli.rawValue
+            "origin": RequestOrigin.cli.rawValue,
+            "session_id": sessionID
         ],
         quietOnOffline: true
     )
@@ -759,6 +775,7 @@ func executeUtteranceCommand(utterance: String) -> Int32 {
             request: AssistantRequest(
                 utterance: trimmed,
                 origin: .cli,
+                sessionID: sessionID,
                 userConfirmed: false
             )
         )
@@ -772,6 +789,7 @@ func executeUtteranceCommand(utterance: String) -> Int32 {
                         request: AssistantRequest(
                             utterance: trimmed,
                             origin: .cli,
+                            sessionID: sessionID,
                             userConfirmed: true,
                             freshConfirmationArgs: firstResponse.confirmationArguments
                         )
@@ -796,7 +814,31 @@ func executeUtteranceCommand(utterance: String) -> Int32 {
     return exitCodeBox.get()
 }
 
-let rawArgs = Array(CommandLine.arguments.dropFirst())
+// `--session <id>` (or `--session=<id>`) is removed before dispatch so it never becomes part of a query.
+var cliSessionID = "default"
+var rawArgs: [String] = []
+do {
+    let original = Array(CommandLine.arguments.dropFirst())
+    var index = 0
+    while index < original.count {
+        let token = original[index]
+        if token == "--session", index + 1 < original.count {
+            cliSessionID = original[index + 1]
+            index += 2
+            continue
+        }
+        if token.hasPrefix("--session=") {
+            cliSessionID = String(token.dropFirst("--session=".count))
+            index += 1
+            continue
+        }
+        rawArgs.append(token)
+        index += 1
+    }
+    if cliSessionID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        cliSessionID = "default"
+    }
+}
 let hasConfirmFlag = rawArgs.contains("--confirm") || rawArgs.contains("-y")
 let args = rawArgs.filter { $0 != "--confirm" && $0 != "-y" }
 
@@ -1435,16 +1477,43 @@ case "quit":
     } else {
         exit(1)
     }
+case "agent":
+    // pearl agent "<goal>" | pearl agent stop | pearl agent status
+    let agentSub = args.count > 1 ? args[1].lowercased() : ""
+    let agentCommand: String
+    var agentArgs: [String: String]? = nil
+    switch agentSub {
+    case "":
+        print("Usage: pearl agent \"<goal>\" | pearl agent stop | pearl agent status")
+        exit(1)
+    case "stop", "cancel":
+        agentCommand = "agent_stop"
+    case "status":
+        agentCommand = "agent_status"
+    default:
+        agentCommand = "agent_start"
+        agentArgs = ["goal": args.dropFirst().joined(separator: " ")]
+    }
+    let agentResult = sendIPC(command: agentCommand, args: agentArgs)
+    if let resp = agentResult.response {
+        print(resp.message)
+        exit(resp.success ? 0 : 1)
+    }
+    exit(1)
 case "ask":
+    if args.count > 1, ["--help", "-h", "help"].contains(args[1].lowercased()) {
+        printAskUsage()
+        exit(0)
+    }
     guard args.count > 1 else {
-        print("Usage: pearl ask <command>")
+        printAskUsage()
         exit(1)
     }
     warnIfAskConfirmIgnored(hasConfirmFlag)
     let askQuery = args.dropFirst().joined(separator: " ")
-    exit(executeUtteranceCommand(utterance: askQuery))
+    exit(executeUtteranceCommand(utterance: askQuery, sessionID: cliSessionID))
 default:
     warnIfAskConfirmIgnored(hasConfirmFlag)
     let fullQuery = args.joined(separator: " ")
-    exit(executeUtteranceCommand(utterance: fullQuery))
+    exit(executeUtteranceCommand(utterance: fullQuery, sessionID: cliSessionID))
 }

@@ -9,7 +9,7 @@ public final class ListBrowserTabsTool: PearlTool {
     public let description = "List open tabs (title and URL) from running Safari and Google Chrome browsers"
     public let tier = ToolTier.t0Observe
     public let requiredTCC: [TCCService] = []
-    public let isReversible = false
+    public let isReversible = true
     
     public var argumentDescriptors: [ToolArgumentDescriptor] {
         return []
@@ -139,7 +139,7 @@ public final class ReadActiveTabTool: PearlTool {
     public let description = "Read the title and URL of the frontmost browser tab in Safari or Chrome"
     public let tier = ToolTier.t0Observe
     public let requiredTCC: [TCCService] = []
-    public let isReversible = false
+    public let isReversible = true
     
     public var argumentDescriptors: [ToolArgumentDescriptor] {
         return []

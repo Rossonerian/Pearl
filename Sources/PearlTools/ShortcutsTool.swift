@@ -8,7 +8,7 @@ public final class ListShortcutsTool: PearlTool {
     public let description = "List installed user shortcuts from the macOS Shortcuts database"
     public let tier = ToolTier.t0Observe
     public let requiredTCC: [TCCService] = []
-    public let isReversible = false
+    public let isReversible = true
     
     public var argumentDescriptors: [ToolArgumentDescriptor] {
         return []

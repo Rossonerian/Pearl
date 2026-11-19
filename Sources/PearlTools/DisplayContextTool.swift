@@ -9,7 +9,7 @@ public final class GetDisplayInfoTool: PearlTool {
     public let description = "Inspect active display resolution, nominal refresh rate, scale factor, and color appearance"
     public let tier = ToolTier.t0Observe
     public let requiredTCC: [TCCService] = []
-    public let isReversible = false
+    public let isReversible = true
     
     public var argumentDescriptors: [ToolArgumentDescriptor] {
         return [
@@ -160,7 +160,7 @@ public final class DisplayContextTool: PearlTool {
     public let description = "Query macOS display specifications, resolution, scaling, and system appearance"
     public let tier = ToolTier.t0Observe
     public let requiredTCC: [TCCService] = []
-    public let isReversible = false
+    public let isReversible = true
     
     private let innerTool = GetDisplayInfoTool()
     

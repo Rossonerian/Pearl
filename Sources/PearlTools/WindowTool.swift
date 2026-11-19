@@ -10,7 +10,7 @@ public final class ListWindowsTool: PearlTool {
     public let description = "List on-screen visible application windows with titles, owners, and frame dimensions"
     public let tier = ToolTier.t0Observe
     public let requiredTCC: [TCCService] = [.accessibility]
-    public let isReversible = false
+    public let isReversible = true
     
     public var argumentDescriptors: [ToolArgumentDescriptor] {
         return []
@@ -101,9 +101,7 @@ public final class ManageWindowTool: PearlTool {
         }
         
         let appName = runningApp.localizedName ?? appQuery
-        let safeAppName = appName
-            .replacingOccurrences(of: "\\", with: "\\\\")
-            .replacingOccurrences(of: "\"", with: "\\\"")
+        let safeAppName = AppleScriptEscaper.quote(appName)
         
         switch action {
         case "focus":
@@ -121,7 +119,7 @@ public final class ManageWindowTool: PearlTool {
         case "minimize":
             let script = """
             tell application "System Events"
-                tell process "\(safeAppName)"
+                tell process \(safeAppName)
                     if (count of windows) > 0 then
                         set miniaturized of window 1 to true
                     end if
@@ -133,7 +131,7 @@ public final class ManageWindowTool: PearlTool {
         case "maximize":
             let script = """
             tell application "System Events"
-                tell process "\(safeAppName)"
+                tell process \(safeAppName)
                     if (count of windows) > 0 then
                         set value of attribute "AXFullScreen" of window 1 to true
                     end if
@@ -152,7 +150,7 @@ public final class ManageWindowTool: PearlTool {
             
             let script = """
             tell application "System Events"
-                tell process "\(safeAppName)"
+                tell process \(safeAppName)
                     if (count of windows) > 0 then
                         set position of window 1 to {\(originX), \(topY)}
                         set size of window 1 to {\(halfWidth), \(fullHeight)}
@@ -172,7 +170,7 @@ public final class ManageWindowTool: PearlTool {
             
             let script = """
             tell application "System Events"
-                tell process "\(safeAppName)"
+                tell process \(safeAppName)
                     if (count of windows) > 0 then
                         set position of window 1 to {\(rightX), \(topY)}
                         set size of window 1 to {\(halfWidth), \(fullHeight)}

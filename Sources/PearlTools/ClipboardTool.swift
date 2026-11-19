@@ -105,7 +105,7 @@ public final class ReadClipboardTool: PearlTool {
     public let description = "Read text from the macOS system clipboard with automatic secret redaction"
     public let tier = ToolTier.t0Observe
     public let requiredTCC: [TCCService] = []
-    public let isReversible = false
+    public let isReversible = true
     
     public var argumentDescriptors: [ToolArgumentDescriptor] {
         return [

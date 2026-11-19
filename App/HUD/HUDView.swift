@@ -37,7 +37,7 @@ public final class InstrumentButton: NSButton {
 }
 
 /// Model representing a single user/assistant conversation turn.
-public struct HUDTurnRecord: Identifiable, Sendable {
+public struct HUDTurnRecord: Identifiable, Sendable, Codable {
     public let id: UUID
     public let timestamp: Date
     public let userText: String
@@ -81,18 +81,28 @@ public final class HUDGlassSurface: NSView {
     public let content = FlippedView()
     private let opaqueFallback = HUDDecorationView()
     private let outline = HUDDecorationView()
+    /// Dark scrim behind the text. Shown only for the Clear glass style, where the background can be bright.
+    private let scrim = HUDDecorationView()
+
+    /// Opaque dark fill for Reduce Transparency. Fixed rather than semantic so it stays dark in every appearance.
+    static let opaqueFallbackColor = NSColor(srgbRed: 0.11, green: 0.11, blue: 0.13, alpha: 0.97)
 
     public override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         opaqueFallback.wantsLayer = true
-        opaqueFallback.layer?.backgroundColor = NSColor.windowBackgroundColor.cgColor
+        opaqueFallback.layer?.backgroundColor = Self.opaqueFallbackColor.cgColor
         opaqueFallback.isHidden = true
+
+        scrim.wantsLayer = true
+        scrim.layer?.backgroundColor = NSColor.black.withAlphaComponent(0.28).cgColor
+        scrim.isHidden = true
 
         outline.wantsLayer = true
         outline.layer?.borderWidth = 1.0
         outline.isHidden = true
 
         glass.contentView = content
+        content.addSubview(scrim, positioned: .below, relativeTo: nil)
         addSubview(opaqueFallback)
         addSubview(glass)
         addSubview(outline)
@@ -108,12 +118,14 @@ public final class HUDGlassSurface: NSView {
         opaqueFallback.frame = rect
         glass.frame = rect
         content.frame = rect
+        scrim.frame = rect
         outline.frame = rect
     }
 
     public func setCornerRadius(_ radius: CGFloat) {
         glass.cornerRadius = radius
         opaqueFallback.layer?.cornerRadius = radius
+        scrim.layer?.cornerRadius = radius
         outline.layer?.cornerRadius = radius
     }
 
@@ -123,11 +135,13 @@ public final class HUDGlassSurface: NSView {
         tint: NSColor?,
         reduceTransparency: Bool,
         outline outlineColor: NSColor?,
-        outlineWidth: CGFloat = 1.0
+        outlineWidth: CGFloat = 1.0,
+        scrim showScrim: Bool = false
     ) {
         glass.style = style
         glass.tintColor = tint
         opaqueFallback.isHidden = !reduceTransparency
+        scrim.isHidden = !showScrim || reduceTransparency
         if let outlineColor {
             outline.isHidden = false
             outline.layer?.borderColor = outlineColor.cgColor
@@ -194,6 +208,13 @@ public final class HUDView: NSView, NSTextFieldDelegate {
     public let responseScrollView = NSScrollView()
     public let responseDocumentView = FlippedView()
     public let responseLabel = NSTextField(wrappingLabelWithString: "")
+    /// "Show more" / "Show less" for long answers. Hidden when the whole answer fits in the collapsed card.
+    public let responseDisclosureButton = InstrumentButton()
+
+    // MARK: - Subviews: Agent plan card (SwiftUI, below the capsule, shown during an agent run)
+    public let agentPlanModel: AgentPlanModel
+    public let agentPlanHost: NSHostingView<AgentPlanCardView>
+    public private(set) var isAgentPlanShown = false
 
     // MARK: - Subviews: Expandable Conversation History Panel
     public let historySurface = HUDGlassSurface()
@@ -212,6 +233,14 @@ public final class HUDView: NSView, NSTextFieldDelegate {
 
     /// Text shown in the response card, or nil when no card is displayed.
     public private(set) var responseText: String?
+    /// True while a long answer is shown at three lines; false when expanded to eight lines and scrolling.
+    public private(set) var responseCollapsed = true
+    /// Set when the history panel must be rebuilt (new turn, appearance change, history opened).
+    private var historyNeedsRender = true
+    /// Width the history cards were last built for.
+    private var renderedHistoryWidth: CGFloat = -1
+    /// Shown in the badge slot while the HUD waits for a follow-up.
+    private static let followUpHintText = "Follow up…"
 
     /// When false (default), live speech partials are never displayed; the capsule reads "Listening...".
     public var showUserTranscript: Bool = false {
@@ -232,6 +261,13 @@ public final class HUDView: NSView, NSTextFieldDelegate {
     public var onToggleTextInputRequested: (() -> Void)?
     public var onSubmitTextQuery: ((String) -> Void)?
     public var onConfirmationResolved: (() -> Void)?
+    /// Key press or click inside the HUD. The panel uses it to extend the follow-up window.
+    public var onUserInteraction: (() -> Void)?
+    /// The response card was expanded or collapsed; the panel re-syncs the window size.
+    public var onResponseToggled: (() -> Void)?
+
+    /// Most recent turns kept in memory and in `history.json`.
+    static let maxTurnRecords = 50
 
     // Date formatter for SF Mono timestamps
     private let timestampFormatter: DateFormatter = {
@@ -244,11 +280,20 @@ public final class HUDView: NSView, NSTextFieldDelegate {
         let state = VoiceVisualState()
         self.voiceState = state
         self.voiceAuraView = NSHostingView(rootView: VoiceAuraRootView(state: state))
+        let planModel = AgentPlanModel()
+        self.agentPlanModel = planModel
+        self.agentPlanHost = NSHostingView(rootView: AgentPlanCardView(model: planModel))
         super.init(frame: frameRect)
+
+        // Glass legibility: text colours are written for a dark background, so the HUD is pinned to dark.
+        self.appearance = NSAppearance(named: .darkAqua)
+        turnRecords = HUDHistoryStore.load()
 
         voiceAuraView.sizingOptions = []
         voiceAuraView.autoresizingMask = [.width, .height]
-        voiceAuraView.setAccessibilityElement(false)
+        // The orb is the only visual indicator of the phase, so VoiceOver reads it as a labelled image.
+        voiceAuraView.setAccessibilityElement(true)
+        voiceAuraView.setAccessibilityRole(.image)
         addSubview(voiceAuraView)
 
         glassContainer.contentView = glassLayer
@@ -258,6 +303,8 @@ public final class HUDView: NSView, NSTextFieldDelegate {
         glassLayer.addSubview(inputSurface)
         glassLayer.addSubview(responseSurface)
         glassLayer.addSubview(historySurface)
+        agentPlanHost.isHidden = true
+        glassLayer.addSubview(agentPlanHost)
 
         setupTopCapsule()
         setupConfirmationBanner()
@@ -335,6 +382,9 @@ public final class HUDView: NSView, NSTextFieldDelegate {
         statusLabel.isBezeled = false
         statusLabel.isEditable = false
         capsuleSurface.content.addSubview(statusLabel)
+        // Clicking the capsule text expands or collapses a long answer (compact-first).
+        let statusClick = NSClickGestureRecognizer(target: self, action: #selector(handleStatusClicked))
+        statusLabel.addGestureRecognizer(statusClick)
 
         // Cloud escalation indicator (never shown for local turns)
         badgeLabel.textColor = NSColor.systemTeal
@@ -374,6 +424,10 @@ public final class HUDView: NSView, NSTextFieldDelegate {
         capsuleSurface.content.addSubview(historyToggleButton)
     }
 
+    @objc private func handleStatusClicked() {
+        toggleResponseExpanded()
+    }
+
     // MARK: - Setup Confirmation Banner
 
     private func setupConfirmationBanner() {
@@ -403,15 +457,16 @@ public final class HUDView: NSView, NSTextFieldDelegate {
         confirmationContainer.addSubview(confirmationToolLabel)
 
         // Prompt / destination detail label (full second row so target paths & destinations remain readable)
-        confirmationPromptLabel.textColor = .white
+        confirmationPromptLabel.textColor = NSColor.white.withAlphaComponent(0.95)
         confirmationPromptLabel.lineBreakMode = .byTruncatingMiddle
         confirmationPromptLabel.drawsBackground = false
         confirmationPromptLabel.isBezeled = false
         confirmationPromptLabel.isEditable = false
         confirmationContainer.addSubview(confirmationPromptLabel)
 
-        // Confirm Button
-        confirmButton.title = "Confirm (Enter)"
+        // Confirm Button. Return cancels (the safe default); confirming takes Cmd+Return or a click.
+        confirmButton.title = "Confirm ⌘↩"
+        confirmButton.toolTip = "Confirm: click or Command+Return"
         confirmButton.wantsLayer = true
         confirmButton.isBordered = false
         confirmButton.layer?.cornerRadius = 7.0
@@ -424,7 +479,8 @@ public final class HUDView: NSView, NSTextFieldDelegate {
         confirmationContainer.addSubview(confirmButton)
 
         // Cancel Button
-        cancelButton.title = "Cancel (Esc)"
+        cancelButton.title = "Cancel ↩ / Esc"
+        cancelButton.toolTip = "Cancel: Return or Escape"
         cancelButton.wantsLayer = true
         cancelButton.isBordered = false
         cancelButton.layer?.cornerRadius = 7.0
@@ -497,6 +553,40 @@ public final class HUDView: NSView, NSTextFieldDelegate {
         responseLabel.isSelectable = false
         responseLabel.textColor = NSColor.white.withAlphaComponent(0.95)
         responseDocumentView.addSubview(responseLabel)
+
+        responseDisclosureButton.bezelStyle = .regularSquare
+        responseDisclosureButton.isBordered = false
+        responseDisclosureButton.isHidden = true
+        responseDisclosureButton.imagePosition = .imageTrailing
+        responseDisclosureButton.target = self
+        responseDisclosureButton.action = #selector(handleResponseDisclosureClicked)
+        responseDisclosureButton.toolTip = "Show the full answer (Cmd+Down)"
+        responseSurface.content.addSubview(responseDisclosureButton)
+    }
+
+    @objc private func handleResponseDisclosureClicked() {
+        toggleResponseExpanded()
+    }
+
+    /// Expands or collapses a long answer in the response card. Also bound to Cmd+Down and a click on the capsule text.
+    public func toggleResponseExpanded() {
+        guard responseText != nil else { return }
+        responseCollapsed.toggle()
+        onUserInteraction?()
+        updateDisclosureButton()
+        onResponseToggled?()
+        updateLayoutFrames()
+    }
+
+    private func updateDisclosureButton() {
+        let chevron = responseCollapsed ? "chevron.down" : "chevron.up"
+        let title = responseCollapsed ? "Show more" : "Show less"
+        responseDisclosureButton.title = title
+        responseDisclosureButton.font = hudFont(10.5, .medium)
+        responseDisclosureButton.contentTintColor = NSColor.systemTeal
+        responseDisclosureButton.image = NSImage(systemSymbolName: chevron, accessibilityDescription: title)?
+            .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 9, weight: .semibold))
+        responseDisclosureButton.setAccessibilityLabel(responseCollapsed ? "Expand response" : "Collapse response")
     }
 
     // MARK: - Setup History Panel
@@ -598,6 +688,9 @@ public final class HUDView: NSView, NSTextFieldDelegate {
             responseSurface.glass.effectIsInteractive = true
         }
 
+        historyNeedsRender = true
+        updateHistoryCountBadge()
+        updateDisclosureButton()
         applyAccessibilityAppearance()
         updateLayoutFrames()
     }
@@ -613,11 +706,14 @@ public final class HUDView: NSView, NSTextFieldDelegate {
         let hcOutline = NSColor.white.withAlphaComponent(0.45)
 
         // Glass draws its own surface; a hairline outline is only drawn for High Contrast.
+        // Clear glass lets bright wallpaper through, so the text surfaces get a dark scrim behind the words.
+        let scrim = appearance.glassStyle == .clear
         capsuleSurface.apply(
             style: glassStyle,
             tint: tint,
             reduceTransparency: reduceTransparency,
-            outline: isHighContrast ? hcOutline : nil
+            outline: isHighContrast ? hcOutline : nil,
+            scrim: scrim
         )
 
         // Focus state uses the accent color so the active input is still identifiable.
@@ -635,21 +731,24 @@ public final class HUDView: NSView, NSTextFieldDelegate {
             tint: tint,
             reduceTransparency: reduceTransparency,
             outline: inputOutline,
-            outlineWidth: inputOutlineWidth
+            outlineWidth: inputOutlineWidth,
+            scrim: scrim
         )
 
         responseSurface.apply(
             style: glassStyle,
             tint: tint,
             reduceTransparency: reduceTransparency,
-            outline: isHighContrast ? NSColor.white.withAlphaComponent(0.35) : nil
+            outline: isHighContrast ? NSColor.white.withAlphaComponent(0.35) : nil,
+            scrim: scrim
         )
 
         historySurface.apply(
             style: glassStyle,
             tint: tint,
             reduceTransparency: reduceTransparency,
-            outline: isHighContrast ? NSColor.white.withAlphaComponent(0.35) : nil
+            outline: isHighContrast ? NSColor.white.withAlphaComponent(0.35) : nil,
+            scrim: scrim
         )
 
         statusLabel.textColor = isHighContrast ? .white : NSColor.white.withAlphaComponent(0.95)
@@ -705,13 +804,46 @@ public final class HUDView: NSView, NSTextFieldDelegate {
         cardWidth - 24 * k - 8
     }
 
-    /// Card height: the text up to eight lines, then the card stays at eight lines and scrolls.
-    private func responseCardHeight(cardWidth: CGFloat) -> CGFloat {
+    /// Full measured height of the answer at this card width (no line cap).
+    private func responseTextHeight(cardWidth: CGFloat) -> CGFloat {
         guard let text = responseText else { return 0 }
+        return Self.measuredHeight(text, font: responseFont, width: responseTextWidth(cardWidth: cardWidth) - 4)
+    }
+
+    /// Long answers get the "Show more" row: anything taller than the collapsed three lines.
+    private func responseNeedsDisclosure(cardWidth: CGFloat) -> Bool {
+        responseTextHeight(cardWidth: cardWidth) > Self.collapsedResponseLines * Self.lineHeight(for: responseFont) + 4
+    }
+
+    static let collapsedResponseLines: CGFloat = 3
+    static let expandedResponseLines: CGFloat = 8
+
+    /// Card height. Collapsed answers show three lines, expanded answers eight and then scroll. The disclosure row
+    /// adds 18 pt when the answer is longer than the collapsed height.
+    private func responseCardHeight(cardWidth: CGFloat) -> CGFloat {
+        guard responseText != nil else { return 0 }
         let font = responseFont
-        let textHeight = Self.measuredHeight(text, font: font, width: responseTextWidth(cardWidth: cardWidth) - 4)
-        let maxTextHeight = 8 * Self.lineHeight(for: font) + 4
-        return min(textHeight, maxTextHeight) + 20 * k
+        let textHeight = responseTextHeight(cardWidth: cardWidth)
+        let lines = responseCollapsed ? Self.collapsedResponseLines : Self.expandedResponseLines
+        let maxTextHeight = lines * Self.lineHeight(for: font) + 4
+        let disclosure: CGFloat = responseNeedsDisclosure(cardWidth: cardWidth) ? 18 * k : 0
+        return min(textHeight, maxTextHeight) + 20 * k + disclosure
+    }
+
+    /// The plan card hides while a confirmation banner owns the capsule.
+    private var isAgentCardVisible: Bool { isAgentPlanShown && !isConfirmationActive }
+
+    /// Fixed-height estimate: header, one row per step (up to eight), message line and buttons.
+    private func agentCardHeight() -> CGFloat {
+        let rows = CGFloat(min(max(agentPlanModel.steps.count, 1), 8))
+        return (96 + rows * 20) * k
+    }
+
+    /// Shows or hides the plan card in the HUD stack. Callers must sync the window frame afterwards.
+    public func setAgentPlanShown(_ shown: Bool) {
+        isAgentPlanShown = shown
+        agentPlanHost.isHidden = !isAgentCardVisible
+        needsLayout = true
     }
 
     private func desiredContentSize() -> NSSize {
@@ -729,6 +861,7 @@ public final class HUDView: NSView, NSTextFieldDelegate {
         var height = capsuleHeight
         if isInputShown { height += gap + inputHeight }
         if isResponseShown { height += gap + responseCardHeight(cardWidth: width) }
+        if isAgentCardVisible { height += gap + agentCardHeight() }
         if isHistoryExpanded { height += gap + historyHeight }
         return NSSize(width: width, height: height)
     }
@@ -766,12 +899,17 @@ public final class HUDView: NSView, NSTextFieldDelegate {
         voiceAuraView.frame = bounds
 
         let currentWidth = contentW
+        // Measure cards at the width the window is animating to, not the lagging bounds, so text does not jump.
+        let targetWidth = desiredContentSize().width
         let gap = 6.0 * k
         let capsuleHeight: CGFloat = (isConfirmationActive ? 56.0 : 48.0) * k
         let bottomAnchored = PearlAppearance.shared.hudPosition == .bottomCenter
         let inputShown = isInputShown
         let responseShown = isResponseShown
-        let cardHeight: CGFloat = responseShown ? responseCardHeight(cardWidth: contentW) : 0
+        let cardHeight: CGFloat = responseShown ? responseCardHeight(cardWidth: targetWidth) : 0
+        let agentShown = isAgentCardVisible
+        let agentHeight: CGFloat = agentShown ? agentCardHeight() : 0
+        var agentY: CGFloat = 0
 
         // In bottom-center mode the capsule is pinned to the bottom edge and the stack grows upward.
         let capsuleY: CGFloat = bottomAnchored ? max(0, contentH - capsuleHeight) : 0
@@ -793,6 +931,10 @@ public final class HUDView: NSView, NSTextFieldDelegate {
                 cardY = edge - cardHeight
                 edge = cardY - gap
             }
+            if agentShown {
+                agentY = edge - agentHeight
+                edge = agentY - gap
+            }
             historyY = 0
             historyH = max(60 * k, edge)
         } else {
@@ -804,6 +946,10 @@ public final class HUDView: NSView, NSTextFieldDelegate {
             if responseShown {
                 cardY = y
                 y += cardHeight + gap
+            }
+            if agentShown {
+                agentY = y
+                y += agentHeight + gap
             }
             historyY = y
             historyH = historyHeight
@@ -889,6 +1035,12 @@ public final class HUDView: NSView, NSTextFieldDelegate {
             inputSurface.isHidden = true
         }
 
+        // 2b. Agent plan card
+        agentPlanHost.isHidden = !agentShown
+        if agentShown {
+            agentPlanHost.frame = NSRect(x: 0, y: agentY, width: currentWidth, height: agentHeight)
+        }
+
         // 3. Response card: wrapped text, scrolls past eight lines
         if responseShown {
             responseSurface.isHidden = false
@@ -896,10 +1048,14 @@ public final class HUDView: NSView, NSTextFieldDelegate {
             responseSurface.setCornerRadius(14 * k)
             let textWidth = responseTextWidth(cardWidth: currentWidth)
             let textHeight = Self.measuredHeight(responseText ?? "", font: responseFont, width: textWidth - 4)
-            let visibleHeight = max(20 * k, cardHeight - 20 * k)
+            let hasDisclosure = responseNeedsDisclosure(cardWidth: targetWidth)
+            let disclosureRow: CGFloat = hasDisclosure ? 18 * k : 0
+            let visibleHeight = max(20 * k, cardHeight - 20 * k - disclosureRow)
             responseScrollView.frame = NSRect(x: 12 * k, y: 10 * k, width: currentWidth - 24 * k, height: visibleHeight)
             responseDocumentView.frame = NSRect(x: 0, y: 0, width: currentWidth - 24 * k, height: max(textHeight, visibleHeight))
             responseLabel.frame = NSRect(x: 4, y: 0, width: textWidth, height: textHeight)
+            responseDisclosureButton.isHidden = !hasDisclosure
+            responseDisclosureButton.frame = NSRect(x: currentWidth - 124 * k, y: cardHeight - 17 * k, width: 112 * k, height: 16 * k)
         } else {
             responseSurface.isHidden = true
         }
@@ -916,7 +1072,11 @@ public final class HUDView: NSView, NSTextFieldDelegate {
             historyCollapseButton.frame = NSRect(x: currentWidth - 32 * k, y: 9 * k, width: 20 * k, height: 20 * k)
 
             historyScrollView.frame = NSRect(x: 10 * k, y: 34 * k, width: currentWidth - 20 * k, height: max(20 * k, historyH - 44 * k))
-            renderHistoryCards()
+            // Cards are rebuilt only when the turns, the appearance or the width changed, not on every layout pass.
+            let historyWidth = targetWidth - 20 * k
+            if historyNeedsRender || abs(renderedHistoryWidth - historyWidth) > 0.5 {
+                renderHistoryCards(width: historyWidth)
+            }
         } else {
             historySurface.isHidden = true
         }
@@ -932,11 +1092,22 @@ public final class HUDView: NSView, NSTextFieldDelegate {
         if phase != .speaking {
             responseText = nil
             responseLabel.stringValue = ""
+            responseCollapsed = true
         }
         if phase == .listening {
             applyStatusLabel("Listening...")
         }
+        voiceAuraView.setAccessibilityLabel(Self.orbAccessibilityLabel(for: phase))
         updateLayoutFrames()
+    }
+
+    private static func orbAccessibilityLabel(for phase: VoicePhase) -> String {
+        switch phase {
+        case .idle: return "Pearl idle"
+        case .listening: return "Pearl listening"
+        case .thinking: return "Pearl thinking"
+        case .speaking: return "Pearl speaking"
+        }
     }
 
     /// Feeds a microphone or activity level (0...1) to the voice visuals. Smoothed internally.
@@ -978,16 +1149,72 @@ public final class HUDView: NSView, NSTextFieldDelegate {
     /// Shows status or response text for `phase`. Text that fits in the capsule stays there. Longer or
     /// multi-line text while speaking goes to the response card below the capsule, wrapped and scrollable.
     public func presentStatus(_ text: String, phase: VoicePhase) {
+        let wasShowingCard = responseText != nil
         setVoicePhase(phase)
         if phase == .speaking, needsResponseCard(text) {
-            responseText = text
-            responseLabel.stringValue = text
-            applyStatusLabel("Pearl replied")
+            // Compact-first: the capsule carries the first sentence and the card carries the full answer, which
+            // doubles as the caption for speech. With captions off the card is not shown and the capsule keeps the sentence.
+            let captionsOn = VoicePreferences.captionsEnabled
+            if captionsOn {
+                responseText = text
+                responseLabel.stringValue = text
+                // A new answer starts collapsed; a streaming update keeps whatever the user chose.
+                if !wasShowingCard { responseCollapsed = true }
+                if !wasShowingCard { updateDisclosureButton() }
+            } else {
+                responseText = nil
+                responseLabel.stringValue = ""
+            }
+            applyStatusLabel(Self.firstSentence(of: text))
         } else {
             responseText = nil
             responseLabel.stringValue = ""
             applyStatusLabel(text)
         }
+        updateLayoutFrames()
+    }
+
+    /// The first sentence (or first line) of an answer, shortened to `limit` characters at a word boundary.
+    static func firstSentence(of text: String, limit: Int = 140) -> String {
+        let flat = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        var cut = flat.endIndex
+        if let newline = flat.firstIndex(where: { $0.isNewline }) {
+            cut = newline
+        }
+        var index = flat.startIndex
+        while index < cut {
+            let character = flat[index]
+            if character == "." || character == "!" || character == "?" {
+                let next = flat.index(after: index)
+                if next == flat.endIndex || flat[next] == " " {
+                    cut = next
+                    break
+                }
+            }
+            index = flat.index(after: index)
+        }
+        var sentence = String(flat[..<cut]).trimmingCharacters(in: .whitespacesAndNewlines)
+        if sentence.count > limit {
+            let prefix = sentence.prefix(limit)
+            if let space = prefix.lastIndex(of: " ") {
+                sentence = String(prefix[..<space]) + "…"
+            } else {
+                sentence = String(prefix) + "…"
+            }
+        }
+        return sentence.isEmpty ? flat : sentence
+    }
+
+    /// Shows or clears the "Follow up…" hint in the badge slot while the HUD waits for a follow-up.
+    public func setFollowUpHint(_ on: Bool) {
+        if on {
+            badgeLabel.stringValue = Self.followUpHintText
+            badgeLabel.textColor = NSColor.white.withAlphaComponent(0.55)
+            badgeLabel.font = hudFont(10, .medium, mono: true)
+        } else if badgeLabel.stringValue == Self.followUpHintText {
+            badgeLabel.stringValue = ""
+        }
+        badgeLabel.isHidden = badgeLabel.stringValue.isEmpty
         updateLayoutFrames()
     }
 
@@ -1068,6 +1295,12 @@ public final class HUDView: NSView, NSTextFieldDelegate {
             onToggleTextInputRequested?()
             return true
         }
+        // Down arrow opens history only from an empty field, so it still moves the caret in a typed query.
+        if commandSelector == #selector(NSResponder.moveDown(_:)),
+           commandTextField.stringValue.isEmpty {
+            toggleHistory()
+            return true
+        }
         return false
     }
 
@@ -1122,6 +1355,7 @@ public final class HUDView: NSView, NSTextFieldDelegate {
 
     public func setHistoryExpanded(_ expanded: Bool) {
         isHistoryExpanded = expanded
+        if expanded { historyNeedsRender = true }
         let chevronConfig = NSImage.SymbolConfiguration(pointSize: 12, weight: .medium)
         historyToggleButton.image = NSImage(
             systemSymbolName: expanded ? "chevron.up" : "chevron.down",
@@ -1139,25 +1373,49 @@ public final class HUDView: NSView, NSTextFieldDelegate {
         toggleHistory()
     }
 
+    /// Appends a finished turn, keeps the last `maxTurnRecords` and saves them to `history.json`.
     public func addTurnRecord(_ record: HUDTurnRecord) {
         turnRecords.append(record)
-        // Maintain last 25 turns to bound memory
-        if turnRecords.count > 25 {
-            turnRecords.removeFirst(turnRecords.count - 25)
+        if turnRecords.count > Self.maxTurnRecords {
+            turnRecords.removeFirst(turnRecords.count - Self.maxTurnRecords)
         }
-        historyCountBadge.stringValue = "\(turnRecords.count) turn\(turnRecords.count == 1 ? "" : "s")"
+        HUDHistoryStore.save(turnRecords)
+        historyNeedsRender = true
+        updateHistoryCountBadge()
         if isHistoryExpanded {
-            renderHistoryCards()
+            updateLayoutFrames()
         }
     }
 
-    /// Renders history entries. Honors `PearlAppearance.showHistoryCards`: cards when true, plain rows with
-    /// hairline dividers when false. Assistant text wraps in full; each card grows to fit it.
-    private func renderHistoryCards() {
+    private func updateHistoryCountBadge() {
+        historyCountBadge.stringValue = "\(turnRecords.count) turn\(turnRecords.count == 1 ? "" : "s")"
+    }
+
+    /// Day title for a history group: "Today", "Yesterday", or a medium date.
+    private static func dayGroupTitle(for date: Date) -> String {
+        let calendar = Calendar.current
+        if calendar.isDateInToday(date) { return "Today" }
+        if calendar.isDateInYesterday(date) { return "Yesterday" }
+        return dayGroupFormatter.string(from: date)
+    }
+
+    private static let dayGroupFormatter: DateFormatter = {
+        let df = DateFormatter()
+        df.dateStyle = .medium
+        df.timeStyle = .none
+        return df
+    }()
+
+    /// Renders history entries, newest first, under date-group headers. Honors `PearlAppearance.showHistoryCards`:
+    /// cards when true, plain rows with hairline dividers when false. Assistant text wraps in full; each card grows to fit it.
+    /// Called from layout only when the turns, the appearance or the width changed.
+    private func renderHistoryCards(width: CGFloat) {
         let k = self.k
         historyDocumentView.subviews.forEach { $0.removeFromSuperview() }
+        historyNeedsRender = false
+        renderedHistoryWidth = width
 
-        let contentWidth = max(historyScrollView.contentView.bounds.width, glassLayer.bounds.width - 20 * k)
+        let contentWidth = max(0, width)
         var currentY: CGFloat = 4.0 * k
         let cardSpacing: CGFloat = 8.0 * k
         let minCardHeight: CGFloat = 76.0 * k
@@ -1175,7 +1433,20 @@ public final class HUDView: NSView, NSTextFieldDelegate {
             return
         }
 
+        let calendar = Calendar.current
+        var currentDay: Date?
         for record in turnRecords.reversed() {
+            let day = calendar.startOfDay(for: record.timestamp)
+            if currentDay != day {
+                currentDay = day
+                let header = NSTextField(labelWithString: Self.dayGroupTitle(for: record.timestamp))
+                header.font = hudFont(10.5, .semibold)
+                header.textColor = NSColor.white.withAlphaComponent(0.50)
+                header.frame = NSRect(x: 10 * k, y: currentY, width: contentWidth - 20 * k, height: 16 * k)
+                historyDocumentView.addSubview(header)
+                currentY += 18 * k
+            }
+
             let textWidth = contentWidth - 20 * k - 4
             let assistantHeight = Self.measuredHeight(record.assistantText, font: assistantFont, width: textWidth)
             let cardHeight = max(minCardHeight, 42 * k + assistantHeight + 14 * k)
@@ -1247,20 +1518,48 @@ public final class HUDView: NSView, NSTextFieldDelegate {
 
     // MARK: - Keyboard Event Handling
 
-    public override func performKeyEquivalent(with event: NSEvent) -> Bool {
-        if isConfirmationActive {
-            if event.keyCode == 36 || event.keyCode == 76 {
+    /// Handles Return and Escape while a confirmation banner is up. Return and Escape cancel (the safe default);
+    /// Command+Return confirms. Returns true when the key was consumed.
+    private func handleConfirmationKey(_ event: NSEvent) -> Bool {
+        guard isConfirmationActive else { return false }
+        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        switch event.keyCode {
+        case 36, 76: // Return / Enter
+            if flags.contains(.command) {
                 handleConfirmClicked()
-                return true
-            } else if event.keyCode == 53 {
+            } else {
                 handleCancelClicked()
-                return true
             }
+            return true
+        case 53: // Escape
+            handleCancelClicked()
+            return true
+        default:
+            return false
+        }
+    }
+
+    public override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if handleConfirmationKey(event) {
+            return true
         }
 
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
-        if flags == .command, event.charactersIgnoringModifiers?.lowercased() == "t", !isConfirmationActive {
+        let key = event.charactersIgnoringModifiers?.lowercased()
+        if flags == .command, key == "t", !isConfirmationActive {
+            onUserInteraction?()
             toggleTextInput()
+            return true
+        }
+        // Cmd+Y opens or closes conversation history.
+        if flags == .command, key == "y", !isConfirmationActive {
+            onUserInteraction?()
+            toggleHistory()
+            return true
+        }
+        // Cmd+Down expands or collapses a long answer.
+        if flags == .command, event.keyCode == 125, responseText != nil, !isConfirmationActive {
+            toggleResponseExpanded()
             return true
         }
 
@@ -1268,14 +1567,10 @@ public final class HUDView: NSView, NSTextFieldDelegate {
     }
 
     public override func keyDown(with event: NSEvent) {
-        if isConfirmationActive {
-            if event.keyCode == 36 || event.keyCode == 76 { // Return / Enter
-                handleConfirmClicked()
-                return
-            } else if event.keyCode == 53 { // ESC
-                handleCancelClicked()
-                return
-            }
+        onUserInteraction?()
+
+        if handleConfirmationKey(event) {
+            return
         }
 
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
@@ -1286,7 +1581,7 @@ public final class HUDView: NSView, NSTextFieldDelegate {
         }
 
         switch event.keyCode {
-        case 53: // ESC key
+        case 53: // Escape: close the text input, then history, then hand off to the panel (which stops the turn)
             if isTextInputExpanded {
                 setTextInputExpanded(false)
                 onToggleTextInputRequested?()
@@ -1295,13 +1590,14 @@ public final class HUDView: NSView, NSTextFieldDelegate {
             } else {
                 onDismissRequested?()
             }
-        case 48, 125: // Tab or Down Arrow
-            if !isTextInputExpanded {
+        case 125: // Down arrow: open history, unless a typed query is in progress
+            if !isTextInputExpanded && !isConfirmationActive {
                 toggleHistory()
             } else {
                 super.keyDown(with: event)
             }
         default:
+            // Tab is left alone so it moves focus between the HUD controls.
             super.keyDown(with: event)
         }
     }

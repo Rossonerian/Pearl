@@ -4,6 +4,7 @@ import AVFoundation
 import CoreGraphics
 import EventKit
 import Speech
+import PearlTools
 import UserNotifications
 
 /// Single source of truth for macOS permission status shared by Settings, Onboarding and the IPC handler.
@@ -122,7 +123,7 @@ public enum PermissionProbe {
 
     private static func probeByScript(appName: String) -> TCCPermissionState {
         var errorInfo: NSDictionary?
-        let script = NSAppleScript(source: "tell application \"\(appName)\" to return name")
+        let script = NSAppleScript(source: "tell application \(AppleScriptEscaper.quote(appName)) to return name")
         _ = script?.executeAndReturnError(&errorInfo)
         guard let errorInfo else { return .granted }
         let code = (errorInfo[NSAppleScript.errorNumber] as? NSNumber)?.intValue ?? 0

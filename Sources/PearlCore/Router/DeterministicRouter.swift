@@ -47,8 +47,19 @@ public final class DeterministicRouter: Sendable {
     private let negationPatterns: [String] = [
         "don't", "dont", "do not", "never mind", "cancel that", "abort", "ignore that"
     ]
+
+    /// Clock and calendar used for relative dates ("tomorrow", "in 2 hours"). Injected so tests can fix the moment.
+    private let clock: @Sendable () -> Date
+    private let calendar: Calendar
+
+    private var resolver: RelativeDateResolver {
+        RelativeDateResolver(now: clock(), calendar: calendar)
+    }
     
-    public init() {}
+    public init(clock: @escaping @Sendable () -> Date = { Date() }, calendar: Calendar = .current) {
+        self.clock = clock
+        self.calendar = calendar
+    }
     
     /// Routes utterance through deterministic matcher first; if low-confidence or open-ended,
     /// falls back to the provided FallbackChain.
@@ -102,6 +113,11 @@ public final class DeterministicRouter: Sendable {
             }
         }
         
+        // 1.2. Capability questions ("what can you do", "help") are answered from the live tool catalog
+        if let capability = RouterIntentPhrases.capability(normalized: RelativeDateResolver.normalize(trimmed)) {
+            return capability
+        }
+
         // 1.5. Capability / How-To Meta-Questions before wake/politeness stripping strips "can you " / "could you "
         let isRawCapabilityQuestion = rawLower.hasSuffix("?") && (
             rawLower.hasPrefix("can you ") ||
@@ -159,6 +175,11 @@ public final class DeterministicRouter: Sendable {
             return ResolvedIntent(toolName: "local_time", arguments: timeArguments, confidence: 1.0)
         }
 
+        // 2c. Countdown timers: set, cancel, list and time-left
+        if let timer = RouterIntentPhrases.timer(cleaned: normalizedCleaned) {
+            return timer
+        }
+
         // 3. Battery Intent
         if lower.contains("battery") || lower.contains("power level") || lower.contains("charging") || lower.contains("plugged into power") {
             return ResolvedIntent(toolName: "battery", arguments: [:], confidence: 1.0)
@@ -200,32 +221,14 @@ public final class DeterministicRouter: Sendable {
             return ResolvedIntent(toolName: "git", arguments: ["subcommand": "status"], confidence: 1.0)
         }
         
-        // 8. Reminders
-        if lowerNoQuestion == "list reminders" || lowerNoQuestion == "list my reminders" || lowerNoQuestion == "show reminders" || lowerNoQuestion == "show my reminders" || lowerNoQuestion == "my reminders" {
-            return ResolvedIntent(toolName: "reminder", arguments: ["action": "list"], confidence: 1.0)
+        // 7b. Disk space and system facts (deterministic, never model-invented)
+        if let system = RouterIntentPhrases.system(normalized: RelativeDateResolver.normalize(normalizedCleaned)) {
+            return system
         }
-        if lowerNoQuestion.hasPrefix("complete reminder ") || lowerNoQuestion.hasPrefix("finish reminder ") || lowerNoQuestion.hasPrefix("mark reminder ") {
-            var rem = String(normalizedCleaned.dropFirst(lowerNoQuestion.hasPrefix("complete reminder ") ? 18 : (lowerNoQuestion.hasPrefix("finish reminder ") ? 16 : 14)))
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            if rem.lowercased().hasSuffix(" as done") { rem = String(rem.dropLast(8)) }
-            else if rem.lowercased().hasSuffix(" done") { rem = String(rem.dropLast(5)) }
-            else if rem.lowercased().hasSuffix(" complete") { rem = String(rem.dropLast(9)) }
-            rem = rem.trimmingCharacters(in: CharacterSet(charactersIn: " \"'."))
-            if !rem.isEmpty {
-                return ResolvedIntent(toolName: "reminder", arguments: ["action": "complete", "title": rem], confidence: 0.96)
-            }
-        }
-        if lower.hasPrefix("remind me to ") {
-            let text = String(normalizedCleaned.dropFirst(13)).trimmingCharacters(in: .whitespaces)
-            return ResolvedIntent(toolName: "reminder", arguments: ["action": "create", "title": text], confidence: 0.95)
-        }
-        if lower.hasPrefix("create reminder ") {
-            let text = String(normalizedCleaned.dropFirst(16)).trimmingCharacters(in: .whitespaces)
-            return ResolvedIntent(toolName: "reminder", arguments: ["action": "create", "title": text], confidence: 0.95)
-        }
-        if lower.hasPrefix("add reminder ") {
-            let text = String(normalizedCleaned.dropFirst(13)).trimmingCharacters(in: .whitespaces)
-            return ResolvedIntent(toolName: "reminder", arguments: ["action": "create", "title": text], confidence: 0.95)
+
+        // 8. Reminders: list, due windows, completion, creation with optional due date
+        if let reminder = RouterIntentPhrases.reminder(cleaned: normalizedCleaned, resolver: resolver) {
+            return reminder
         }
         
         // 9. Tasks & To-Dos
@@ -270,6 +273,12 @@ public final class DeterministicRouter: Sendable {
         // 14. Calendar & Clipboard (for Skills & Direct Commands)
         if lower == "list calendar events" || lower == "show calendar events" || lower == "my calendar events" || lower == "check calendar" {
             return ResolvedIntent(toolName: "list_calendar_events", arguments: ["time_window": "today"], confidence: 1.0)
+        }
+        if let calendarIntent = RouterIntentPhrases.calendar(normalized: RelativeDateResolver.normalize(normalizedCleaned), resolver: resolver) {
+            return calendarIntent
+        }
+        if let weather = RouterIntentPhrases.weather(normalized: RelativeDateResolver.normalize(normalizedCleaned)) {
+            return weather
         }
         if lower == "read clipboard" || lower == "check clipboard" || lower == "what is in my clipboard" || lower == "what's in my clipboard" {
             return ResolvedIntent(toolName: "read_clipboard", arguments: [:], confidence: 1.0)

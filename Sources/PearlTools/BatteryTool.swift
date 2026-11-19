@@ -7,7 +7,7 @@ public final class BatteryTool: PearlTool {
     public let description = "Get current battery percentage and charging status"
     public let tier = ToolTier.t0Observe
     public let requiredTCC: [TCCService] = []
-    public let isReversible = false
+    public let isReversible = true
     
     public init() {}
     

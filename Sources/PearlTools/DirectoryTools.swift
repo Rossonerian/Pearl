@@ -226,7 +226,7 @@ public final class ListDirectoryTool: PearlTool {
     public let description = "List files and folders inside an approved directory with optional recursion, limit, and filtering"
     public let tier = ToolTier.t0Observe
     public let requiredTCC: [TCCService] = []
-    public let isReversible = false
+    public let isReversible = true
 
     public var argumentDescriptors: [ToolArgumentDescriptor] {
         return [

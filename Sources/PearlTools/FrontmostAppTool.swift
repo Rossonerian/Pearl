@@ -7,7 +7,7 @@ public final class FrontmostAppTool: PearlTool {
     public let description = "Get the name and bundle identifier of the currently active frontmost application"
     public let tier = ToolTier.t0Observe
     public let requiredTCC: [TCCService] = []
-    public let isReversible = false
+    public let isReversible = true
     
     public init() {}
     

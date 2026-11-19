@@ -87,6 +87,12 @@ public enum CalendarDateHelper {
         let calendar = Calendar.current
         let now = Date()
         
+        // 0. Named windows come from the shared resolver so calendar and reminders agree on "today", "this week", etc.
+        if let named = window?.trimmingCharacters(in: .whitespacesAndNewlines), !named.isEmpty,
+           let resolved = RelativeDateResolver(now: now, calendar: calendar).window(for: named) {
+            return (resolved.start, resolved.end, resolved.label)
+        }
+        
         // 1. Explicit start and end date
         if let s = startDateStr, let parsedStart = parseDate(s) {
             let parsedEnd: Date
@@ -407,7 +413,7 @@ public final class ListCalendarEventsTool: PearlTool {
     public let description = "List calendar events for a time window (e.g. today, tomorrow, next N days)"
     public let tier = ToolTier.t0Observe
     public let requiredTCC: [TCCService] = [.calendar]
-    public let isReversible = false
+    public let isReversible = true
     
     public var argumentDescriptors: [ToolArgumentDescriptor] {
         return [
@@ -503,7 +509,7 @@ public final class CheckCalendarAvailabilityTool: PearlTool {
     public let description = "Check for schedule conflicts within a specific date/time range"
     public let tier = ToolTier.t0Observe
     public let requiredTCC: [TCCService] = [.calendar]
-    public let isReversible = false
+    public let isReversible = true
     
     public var argumentDescriptors: [ToolArgumentDescriptor] {
         return [

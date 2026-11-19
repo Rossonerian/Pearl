@@ -9,7 +9,7 @@ public final class VaultListTool: PearlTool {
     public let description = "List all markdown notes in the Obsidian-compatible Pearl vault"
     public let tier = ToolTier.t0Observe
     public let requiredTCC: [TCCService] = []
-    public let isReversible = false
+    public let isReversible = true
     
     public var argumentDescriptors: [ToolArgumentDescriptor] {
         return [

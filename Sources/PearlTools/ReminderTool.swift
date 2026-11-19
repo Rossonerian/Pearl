@@ -10,6 +10,8 @@ public struct LocalReminderItem: Codable, Sendable, Equatable {
     public let createdAt: Date
     public var completedAt: Date?
     public var eventKitIdentifier: String?
+    /// Optional due date. Older stores without this field decode with nil.
+    public var dueDate: Date?
 
     public init(
         id: String = UUID().uuidString,
@@ -17,7 +19,8 @@ public struct LocalReminderItem: Codable, Sendable, Equatable {
         isCompleted: Bool = false,
         createdAt: Date = Date(),
         completedAt: Date? = nil,
-        eventKitIdentifier: String? = nil
+        eventKitIdentifier: String? = nil,
+        dueDate: Date? = nil
     ) {
         self.id = id
         self.title = title
@@ -25,6 +28,7 @@ public struct LocalReminderItem: Codable, Sendable, Equatable {
         self.createdAt = createdAt
         self.completedAt = completedAt
         self.eventKitIdentifier = eventKitIdentifier
+        self.dueDate = dueDate
     }
 }
 
@@ -55,6 +59,18 @@ public final class ReminderTool: PearlTool {
                 type: "string",
                 description: "Reminder ID prefix or UUID (for complete)",
                 isRequired: false
+            ),
+            ToolArgumentDescriptor(
+                name: "due",
+                type: "string",
+                description: "Optional due date/time: 'yyyy-MM-dd HH:mm' or a phrase such as 'tomorrow at 5pm' (for create)",
+                isRequired: false
+            ),
+            ToolArgumentDescriptor(
+                name: "window",
+                type: "string",
+                description: "Only list reminders due in this window: today, tomorrow, this week, next 3 days (for list)",
+                isRequired: false
             )
         ]
     }
@@ -77,22 +93,58 @@ public final class ReminderTool: PearlTool {
         if let rawAction = rawAction, !rawAction.isEmpty {
             action = rawAction
         } else {
-            action = hasTitle ? "create" : "list"
+            // A request with no content is a question, never a silent list.
+            action = hasTitle ? "create" : "ask"
         }
 
         switch action {
         case "list", "show", "get":
-            return await listReminders()
+            return await listReminders(windowPhrase: args["window"], now: Date())
         case "create", "add", "new":
             let rawTitle = (args["title"] ?? args["text"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             guard !rawTitle.isEmpty else {
                 return ToolResult(
                     success: false,
-                    message: "Missing required 'title' argument for creating a reminder.",
+                    message: "What should I remind you about?",
                     errorCode: .invalidArguments
                 )
             }
-            return await createReminder(title: rawTitle)
+            let dueArgument = (args["due"] ?? args["due_date"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            var due: Date? = nil
+            if !dueArgument.isEmpty {
+                let resolver = RelativeDateResolver(now: Date())
+                guard let parsed = Self.parseDue(dueArgument, resolver: resolver) else {
+                    return ToolResult(
+                        success: false,
+                        message: "I could not understand the time '\(dueArgument)'. Please give a time such as 'tomorrow at 5pm'.",
+                        errorCode: .invalidArguments
+                    )
+                }
+                if parsed < Date().addingTimeInterval(-60) {
+                    let suggestion = parsed.addingTimeInterval(86_400)
+                    var offer: OfferProposal? = nil
+                    if Calendar.current.isDateInTomorrow(suggestion) {
+                        let clock = DateFormatter()
+                        clock.locale = Locale(identifier: "en_US_POSIX")
+                        clock.dateFormat = "h:mma"
+                        let time = clock.string(from: suggestion)
+                        offer = OfferProposal(
+                            description: "set the reminder for tomorrow at \(time)",
+                            request: "remind me to \(rawTitle) tomorrow at \(time)"
+                        )
+                    }
+                    return ToolResult(
+                        success: false,
+                        message: "I did not create '\(rawTitle)' because \(Self.describeDate(parsed)) has already passed. Did you mean \(Self.describeDate(suggestion))? Please confirm a future time and I will set it.",
+                        errorCode: .invalidArguments,
+                        offer: offer
+                    )
+                }
+                due = parsed
+            }
+            return await createReminder(title: rawTitle, due: due)
+        case "ask", "clarify":
+            return ToolResult(success: false, message: "What should I remind you about?", errorCode: .invalidArguments)
         case "complete", "done", "finish":
             let idQuery = args["id"]?.trimmingCharacters(in: .whitespacesAndNewlines)
             let titleQuery = (args["title"] ?? args["text"])?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -108,17 +160,27 @@ public final class ReminderTool: PearlTool {
 
     // MARK: - Actions
 
-    private func listReminders() async -> ToolResult {
-        var displayEntries: [(id: String, title: String)] = []
+    private func listReminders(windowPhrase: String?, now: Date) async -> ToolResult {
+        let resolver = RelativeDateResolver(now: now)
+        var window: ResolvedDateWindow? = nil
+        let phrase = (windowPhrase ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if !phrase.isEmpty {
+            guard let resolved = resolver.window(for: phrase) else {
+                return ToolResult(success: false, message: "I could not understand the window '\(phrase)'.", errorCode: .invalidArguments)
+            }
+            window = resolved
+        }
+
+        var displayEntries: [(id: String, title: String, due: Date?)] = []
         var seenEKIDs = Set<String>()
         var seenLowerTitles = Set<String>()
 
         if customStoreURL == nil && Self.isEventKitAuthorized() {
-            let ekItems = await fetchActiveEventKitReminders()
+            let ekItems = await fetchActiveEventKitReminders(window: window)
             for item in ekItems {
                 seenEKIDs.insert(item.id)
                 seenLowerTitles.insert(item.title.lowercased())
-                displayEntries.append((id: String(item.id.prefix(8)), title: item.title))
+                displayEntries.append((id: String(item.id.prefix(8)), title: item.title, due: item.dueDate))
             }
         }
 
@@ -130,30 +192,35 @@ public final class ReminderTool: PearlTool {
             if seenLowerTitles.contains(item.title.lowercased()) {
                 continue
             }
+            if let window = window {
+                guard let due = item.dueDate, due >= window.start, due < window.end else { continue }
+            }
             seenLowerTitles.insert(item.title.lowercased())
-            displayEntries.append((id: String(item.id.prefix(8)), title: item.title))
+            displayEntries.append((id: String(item.id.prefix(8)), title: item.title, due: item.dueDate))
         }
 
+        let scope = window.map { " due \($0.label)" } ?? ""
         if displayEntries.isEmpty {
             return ToolResult(
                 success: true,
-                message: "No active reminders found.",
+                message: "No active reminders\(scope) found.",
                 errorCode: .completed
             )
         }
 
         let formatted = displayEntries.prefix(25).enumerated().map { idx, entry in
-            "\(idx + 1). \(entry.title) [ID: \(entry.id)]"
+            let dueText = entry.due.map { " (due \(Self.describeDate($0)))" } ?? ""
+            return "\(idx + 1). \(entry.title)\(dueText) [ID: \(entry.id)]"
         }.joined(separator: "; ")
 
         return ToolResult(
             success: true,
-            message: "Reminders (\(displayEntries.count)): \(formatted)",
+            message: "Reminders\(scope) (\(displayEntries.count)): \(formatted)",
             errorCode: .completed
         )
     }
 
-    private func createReminder(title: String) async -> ToolResult {
+    private func createReminder(title: String, due: Date? = nil) async -> ToolResult {
         var ekSaved = false
         var reminderID: String? = nil
 
@@ -165,6 +232,9 @@ public final class ReminderTool: PearlTool {
                     let rem = EKReminder(eventStore: store)
                     rem.title = title
                     rem.calendar = defaultCal
+                    if let due = due {
+                        rem.dueDateComponents = Calendar.current.dateComponents([.year, .month, .day, .hour, .minute], from: due)
+                    }
                     if (try? store.save(rem, commit: true)) != nil {
                         ekSaved = true
                         reminderID = rem.calendarItemIdentifier
@@ -176,7 +246,8 @@ public final class ReminderTool: PearlTool {
         let item = LocalReminderItem(
             title: title,
             isCompleted: false,
-            eventKitIdentifier: reminderID
+            eventKitIdentifier: reminderID,
+            dueDate: due
         )
         mutateLocalReminders { list in
             list.append(item)
@@ -201,9 +272,10 @@ public final class ReminderTool: PearlTool {
 
         let destination = ekSaved ? "Apple Reminders" : "Reminders"
         let shortID = String(item.id.prefix(8))
+        let dueText = due.map { " due \(Self.describeDate($0))" } ?? ""
         return ToolResult(
             success: true,
-            message: "Added '\(title)' to \(destination) [ID: \(shortID)].",
+            message: "Added '\(title)'\(dueText) to \(destination) [ID: \(shortID)].",
             undoAction: undoAction,
             errorCode: .completed
         )
@@ -318,6 +390,21 @@ public final class ReminderTool: PearlTool {
     private struct EKReminderSnapshot: Sendable {
         let id: String
         let title: String
+        let dueDate: Date?
+    }
+
+    /// Parses a due argument: "yyyy-MM-dd HH:mm" or any phrase the resolver understands.
+    static func parseDue(_ text: String, resolver: RelativeDateResolver) -> Date? {
+        if let date = resolver.date(for: text) { return date }
+        return nil
+    }
+
+    /// "Mon, Nov 23 at 5:00 PM" style text for replies.
+    static func describeDate(_ date: Date) -> String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US")
+        formatter.dateFormat = "EEE, MMM d 'at' h:mm a"
+        return formatter.string(from: date)
     }
 
     private static func isEventKitAuthorized() -> Bool {
@@ -359,14 +446,25 @@ public final class ReminderTool: PearlTool {
         }
     }
 
-    private func fetchActiveEventKitReminders() async -> [EKReminderSnapshot] {
+    private func fetchActiveEventKitReminders(window: ResolvedDateWindow? = nil) async -> [EKReminderSnapshot] {
         let store = EKEventStore()
-        let predicate = store.predicateForIncompleteReminders(withDueDateStarting: nil, ending: nil, calendars: nil)
+        let predicate = store.predicateForIncompleteReminders(
+            withDueDateStarting: window?.start,
+            ending: window?.end,
+            calendars: nil
+        )
         return await withCheckedContinuation { continuation in
             store.fetchReminders(matching: predicate) { items in
                 let snapshots = (items ?? [])
                     .filter { !$0.isCompleted }
-                    .map { EKReminderSnapshot(id: $0.calendarItemIdentifier, title: $0.title ?? "Untitled") }
+                    .map { reminder -> EKReminderSnapshot in
+                        let due = reminder.dueDateComponents.flatMap { Calendar.current.date(from: $0) }
+                        return EKReminderSnapshot(
+                            id: reminder.calendarItemIdentifier,
+                            title: reminder.title ?? "Untitled",
+                            dueDate: due
+                        )
+                    }
                 continuation.resume(returning: snapshots)
             }
         }

@@ -20,7 +20,7 @@ public enum TCCPermissionState: Sendable, Equatable {
     case notDetermined
     case denied
     case restricted
-    
+
     public var label: String {
         switch self {
         case .granted: return "Granted"
@@ -30,7 +30,7 @@ public enum TCCPermissionState: Sendable, Equatable {
         case .restricted: return "Restricted"
         }
     }
-    
+
     public var symbolName: String {
         switch self {
         case .granted: return "checkmark.circle.fill"
@@ -38,7 +38,7 @@ public enum TCCPermissionState: Sendable, Equatable {
         case .denied, .restricted: return "xmark.circle.fill"
         }
     }
-    
+
     public var tintColor: Color {
         switch self {
         case .granted: return .green
@@ -56,9 +56,40 @@ public struct TCCPermissionEntry: Identifiable, Sendable {
     public let settingsURL: String
 }
 
+/// The five panes of Settings, in display order.
+public enum SettingsPane: String, CaseIterable, Identifiable, Sendable {
+    case general
+    case appearance
+    case voice
+    case agent
+    case privacyAndModels
+
+    public var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .general: return "General"
+        case .appearance: return "Appearance"
+        case .voice: return "Voice"
+        case .agent: return "Agent"
+        case .privacyAndModels: return "Privacy & Models"
+        }
+    }
+
+    var systemImage: String {
+        switch self {
+        case .general: return "gearshape"
+        case .appearance: return "paintpalette"
+        case .voice: return "waveform"
+        case .agent: return "wand.and.stars"
+        case .privacyAndModels: return "lock.shield"
+        }
+    }
+}
+
 @Observable
 public final class SettingsViewModel {
-    public var selectedTab = 0
+    public var selectedPane: SettingsPane = .general
     public var deterministicTierEnabled = true
     public var localLLMTierEnabled = true
     public var cloudTierEnabled = true
@@ -71,9 +102,15 @@ public final class SettingsViewModel {
     public var factCount: Int = 0
     public var profileByteCount: Int = 0
     public var schemaVersion: Int = 1
+    public var storedFacts: [MemoryFact] = []
+    public var showFacts = false
     public var showWipeAlert = false
+    public var showHistoryAlert = false
+    public var showResetAlert = false
     public var statusMessage = ""
     public var launchAtLoginEnabled = false
+    public var speakResponsesPreference = true
+    public var followUpWindowEnabled = true
     public var hasAnthropicKey = false
     public var anthropicKeyInput = ""
     public var keyStatusMessage = ""
@@ -83,20 +120,24 @@ public final class SettingsViewModel {
     public var loginItemNotice = ""
     public var loginItemRequiresApproval = false
     public var activePersona = "executive"
-    
-    
+    public let auditLogPath = PearlStoragePaths.fileURL(named: "audit.log").path
+
     // Folders & TCC Permissions
     public var folderEntries: [ApprovedFolderEntry] = []
     public var folderStatusMessage = ""
     public var folderErrorMessage: String? = nil
     public var tccEntries: [TCCPermissionEntry] = []
-    
+
     public init() {}
+
+    /// Two-way binding to a stored property, for controls that need no side effects.
+    func binding<T>(_ keyPath: ReferenceWritableKeyPath<SettingsViewModel, T>) -> Binding<T> {
+        Binding(get: { self[keyPath: keyPath] }, set: { self[keyPath: keyPath] = $0 })
+    }
 }
 
-/// Native SwiftUI Settings Interface for Pearl 3.3.0.
-/// Controls launch preferences, execution tiers, model routing, spend caps,
-/// approved folders, live macOS TCC status, and memory inspection/erasure.
+/// Native SwiftUI Settings window for Pearl.
+/// Five panes: General, Appearance, Voice, Agent, and Privacy & Models.
 public struct SettingsView: View {
     public var state = SettingsViewModel()
     @ObservedObject private var appearance = PearlAppearance.shared
@@ -106,97 +147,101 @@ public struct SettingsView: View {
     public init() {}
 
     public var body: some View {
-        TabView(selection: Binding(get: { state.selectedTab }, set: { state.selectedTab = $0 })) {
-            generalTab
-                .tabItem {
-                    Label("General", systemImage: "gearshape")
-                }
-                .tag(0)
+        TabView(selection: Binding(get: { state.selectedPane }, set: { state.selectedPane = $0 })) {
+            generalPane
+                .tabItem { Label(SettingsPane.general.title, systemImage: SettingsPane.general.systemImage) }
+                .tag(SettingsPane.general)
 
-            appearanceTab
-                .tabItem {
-                    Label("Appearance", systemImage: "paintpalette")
-                }
-                .tag(4)
+            appearancePane
+                .tabItem { Label(SettingsPane.appearance.title, systemImage: SettingsPane.appearance.systemImage) }
+                .tag(SettingsPane.appearance)
 
-            voiceTab
-                .tabItem {
-                    Label("Voice", systemImage: "waveform")
-                }
-                .tag(5)
+            VoiceSettingsView()
+                .tabItem { Label(SettingsPane.voice.title, systemImage: SettingsPane.voice.systemImage) }
+                .tag(SettingsPane.voice)
 
-            tiersAndModelsTab
-                .tabItem {
-                    Label("Tiers & Models", systemImage: "cpu")
-                }
-                .tag(1)
-            
-            spendCapsTab
-                .tabItem {
-                    Label("Spend Caps", systemImage: "creditcard")
-                }
-                .tag(2)
-            
-            memoryAndPrivacyTab
-                .tabItem {
-                    Label("Memory & Privacy", systemImage: "brain.head.profile")
-                }
-                .tag(3)
+            AgentSettingsView()
+                .tabItem { Label(SettingsPane.agent.title, systemImage: SettingsPane.agent.systemImage) }
+                .tag(SettingsPane.agent)
+
+            privacyAndModelsPane
+                .tabItem { Label(SettingsPane.privacyAndModels.title, systemImage: SettingsPane.privacyAndModels.systemImage) }
+                .tag(SettingsPane.privacyAndModels)
         }
-        .frame(width: 600, height: 520)
-        .padding()
+        .frame(minWidth: 640, idealWidth: 680, maxWidth: .infinity, minHeight: 560, idealHeight: 640, maxHeight: .infinity)
         .tint(Color(nsColor: appearance.accentColor))
+        .dynamicTypeSize(appearance.textScale.dynamicTypeSize)
+        .alert("Wipe All Memory?", isPresented: state.binding(\.showWipeAlert)) {
+            Button("Cancel", role: .cancel) {}
+            Button("Erase All Facts", role: .destructive) { wipeMemory() }
+        } message: {
+            Text("This permanently deletes all stored profile facts and learned user context. This cannot be undone.")
+        }
+        .alert("Clear Conversation History?", isPresented: state.binding(\.showHistoryAlert)) {
+            Button("Cancel", role: .cancel) {}
+            Button("Clear History", role: .destructive) { clearHistory() }
+        } message: {
+            Text("This clears the current conversation context. Saved memories and the audit log are not affected.")
+        }
+        .alert("Reset Appearance to Defaults?", isPresented: state.binding(\.showResetAlert)) {
+            Button("Cancel", role: .cancel) {}
+            Button("Reset", role: .destructive) {
+                appearance.reset()
+                state.statusMessage = "Appearance reset to defaults."
+            }
+        } message: {
+            Text("Accent, glass, HUD size, position, text size, motion, and voice visual style return to their defaults.")
+        }
         .onAppear {
             loadConfig()
             loadMemoryStats()
             refreshFoldersAndPermissions()
         }
     }
-    
-    // MARK: - Tab 1: General
-    private var generalTab: some View {
+
+    // MARK: - Pane 1: General
+
+    private var generalPane: some View {
         Form {
-            Section(header: Label("Startup & Hotkey Activation", systemImage: "keyboard")) {
-                Toggle("Launch Pearl at Login", isOn: Binding(
+            Section(header: Label("Startup & Hotkey", systemImage: "keyboard")) {
+                Toggle("Launch Pearl at login", isOn: Binding(
                     get: { state.launchAtLoginEnabled },
-                    set: { newValue in
-                        applyLaunchAtLoginToggle(newValue)
-                    }
+                    set: { applyLaunchAtLoginToggle($0) }
                 ))
-                Text("Starts Pearl as a background menu bar instrument when you sign in to macOS.")
+                Text("Starts Pearl as a background menu bar app when you sign in to macOS.")
                     .font(.caption)
-                    .foregroundColor(.secondary)
-                
+                    .foregroundStyle(.secondary)
+
                 if !state.loginItemNotice.isEmpty {
                     HStack(spacing: 8) {
                         Image(systemName: state.loginItemRequiresApproval ? "exclamationmark.triangle.fill" : "info.circle")
-                            .foregroundColor(state.loginItemRequiresApproval ? .orange : .secondary)
+                            .foregroundStyle(state.loginItemRequiresApproval ? .orange : .secondary)
+                            .accessibilityHidden(true)
                         Text(state.loginItemNotice)
                             .font(.caption)
-                            .foregroundColor(state.loginItemRequiresApproval ? .orange : .secondary)
+                            .foregroundStyle(state.loginItemRequiresApproval ? .orange : .secondary)
                         if state.loginItemRequiresApproval {
                             Spacer()
                             Button("Open Login Items…") {
                                 openSystemSettingsPane("x-apple.systempreferences:com.apple.LoginItems-Settings.extension")
                             }
-                            .buttonStyle(.glass)
+                            .buttonStyle(.bordered)
                             .controlSize(.small)
                         }
                     }
                 }
-                
+
                 LabeledContent("Global Hotkey") {
-                    Text("⌃⌥Space (Ctrl + Opt + Space)")
-                        .font(.system(.body, design: .monospaced).monospacedDigit())
-                        .foregroundColor(.primary)
+                    Text("⌃⌥Space (Control + Option + Space)")
+                        .font(.system(.body, design: .monospaced))
                 }
-                Text("Summons the floating instrument HUD capsule across all spaces and full-screen apps.")
+                Text("Opens Pearl's HUD from any app, including full-screen apps.")
                     .font(.caption)
-                    .foregroundColor(.secondary)
+                    .foregroundStyle(.secondary)
             }
-            
-            Section(header: Label("Persona & Talk-Back", systemImage: "person.wave.2")) {
-                Picker("Assistant Persona", selection: Binding(
+
+            Section(header: Label("Assistant", systemImage: "person.wave.2")) {
+                Picker("Persona", selection: Binding(
                     get: { state.activePersona },
                     set: { newValue in
                         state.activePersona = newValue
@@ -210,34 +255,61 @@ public struct SettingsView: View {
                         Text("\(mode.displayName) — \(mode.description)").tag(mode.rawValue)
                     }
                 }
-            }
-            
-            Section(header: Label("Updates & Distribution", systemImage: "arrow.triangle.2.circlepath")) {
-                Text("Updates: install new versions via Homebrew (`brew upgrade --cask pearl`).")
+
+                Toggle("Speak responses", isOn: Binding(
+                    get: { state.speakResponsesPreference },
+                    set: { newValue in
+                        state.speakResponsesPreference = newValue
+                        VoicePreferences.speakResponsesPreference = newValue
+                    }
+                ))
+                Text("Answers to voice questions are read aloud. Mute for 1 Hour in the menu bar pauses speech temporarily.")
                     .font(.caption)
-                    .foregroundColor(.secondary)
+                    .foregroundStyle(.secondary)
+
+                Toggle("Keep listening briefly after an answer", isOn: Binding(
+                    get: { state.followUpWindowEnabled },
+                    set: { newValue in
+                        state.followUpWindowEnabled = newValue
+                        VoicePreferences.followUpWindowEnabled = newValue
+                    }
+                ))
+                Text("Lets you ask a follow-up without pressing the hotkey again.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
-            
-            Section(header: Label("Diagnostic Info", systemImage: "gauge.with.needle")) {
-                LabeledContent("App Version") {
+
+            Section(header: Label("Updates", systemImage: "arrow.triangle.2.circlepath")) {
+                Text("Install new versions with Homebrew: brew upgrade --cask pearl")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .textSelection(.enabled)
+            }
+
+            Section(header: Label("About This Mac", systemImage: "info.circle")) {
+                LabeledContent("Version") {
                     Text("Pearl \(PearlConfig.currentVersion)")
-                        .font(.system(.body, design: .monospaced).monospacedDigit())
+                        .font(.system(.body, design: .monospaced))
                 }
-                LabeledContent("Host Architecture") {
-                    Text("Apple Silicon (A18 Pro / M-Series)")
+                LabeledContent("Processor") {
+                    Text(MacHardware.chipName)
                 }
-                LabeledContent("IPC Transport") {
-                    Text("Local Unix Domain Socket (0 TCP listeners)")
-                        .font(.system(.callout, design: .monospaced).monospacedDigit())
-                        .foregroundColor(.green)
+                LabeledContent("Memory") {
+                    Text(MacHardware.memoryDescription)
+                        .font(.system(.body, design: .monospaced))
+                }
+                LabeledContent("Service Connection") {
+                    Text("Local Unix domain socket")
+                        .font(.system(.body, design: .monospaced))
                 }
             }
         }
         .formStyle(.grouped)
     }
-    
-    // MARK: - Tab: Appearance (Liquid Glass cards; persisted via PearlAppearance.shared)
-    private var appearanceTab: some View {
+
+    // MARK: - Pane 2: Appearance
+
+    private var appearancePane: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
                 if reduceTransparency || reduceMotion {
@@ -252,12 +324,12 @@ public struct SettingsView: View {
                         Spacer()
                         Text(appearance.accent.displayName)
                             .font(.caption)
-                            .foregroundColor(.secondary)
+                            .foregroundStyle(.secondary)
                     }
                 }
 
                 appearanceCard("Glass", systemImage: "square.stack.3d.up") {
-                    Picker("Glass Style", selection: $appearance.glassStyle) {
+                    Picker("Glass style", selection: $appearance.glassStyle) {
                         ForEach(GlassStyle.allCases) { style in
                             Text(style.displayName).tag(style)
                         }
@@ -266,26 +338,41 @@ public struct SettingsView: View {
                     .labelsHidden()
 
                     HStack(spacing: 10) {
-                        Text("Tint Strength")
-                            .foregroundColor(appearance.glassStyle == .tinted ? .primary : .secondary)
+                        Text("Tint strength")
+                            .foregroundStyle(appearance.glassStyle == .tinted ? .primary : .secondary)
                         Slider(value: $appearance.tintStrength, in: PearlAppearance.tintStrengthRange)
                             .disabled(appearance.glassStyle != .tinted)
-                            .accessibilityLabel("Tint Strength")
+                            .accessibilityLabel("Tint strength")
+                            .accessibilityValue("\(Int((appearance.tintStrength * 100).rounded())) percent")
                         Text("\(Int((appearance.tintStrength * 100).rounded()))%")
                             .font(.system(.caption, design: .monospaced).monospacedDigit())
-                            .foregroundColor(.secondary)
+                            .foregroundStyle(.secondary)
                             .frame(width: 40, alignment: .trailing)
+                            .accessibilityHidden(true)
                     }
                     Text(appearance.glassStyle == .tinted
                          ? "Glass is tinted toward the accent color."
-                         : "Tint strength applies only when Glass Style is Tinted.")
+                         : "Tint strength applies only when Glass style is Tinted.")
                         .font(.caption)
-                        .foregroundColor(.secondary)
+                        .foregroundStyle(.secondary)
+                }
+
+                appearanceCard("Voice Visual", systemImage: "waveform") {
+                    Picker("Voice visual", selection: $appearance.voiceVisualStyle) {
+                        ForEach(VoiceVisualStyle.allCases) { style in
+                            Text(style.displayName).tag(style)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    Text("Shown while Pearl listens, thinks, and speaks.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
 
                 appearanceCard("HUD", systemImage: "capsule") {
                     settingRow("Size") {
-                        Picker("HUD Size", selection: $appearance.hudSize) {
+                        Picker("HUD size", selection: $appearance.hudSize) {
                             ForEach(HUDSize.allCases) { size in
                                 Text(size.displayName).tag(size)
                             }
@@ -294,18 +381,8 @@ public struct SettingsView: View {
                         .labelsHidden()
                         .frame(width: 240)
                     }
-                    settingRow("Text Size") {
-                        Picker("Text Size", selection: $appearance.textScale) {
-                            ForEach(TextScale.allCases) { scale in
-                                Text(scale.displayName).tag(scale)
-                            }
-                        }
-                        .pickerStyle(.segmented)
-                        .labelsHidden()
-                        .frame(width: 240)
-                    }
                     settingRow("Position") {
-                        Picker("HUD Position", selection: $appearance.hudPosition) {
+                        Picker("HUD position", selection: $appearance.hudPosition) {
                             ForEach(HUDPosition.allCases) { position in
                                 Text(position.displayName).tag(position)
                             }
@@ -319,28 +396,15 @@ public struct SettingsView: View {
                         Button("Preview HUD") {
                             NotificationCenter.default.post(name: .pearlPreviewHUD, object: nil)
                         }
-                        .buttonStyle(.glass)
+                        .buttonStyle(.bordered)
                         .accessibilityHint("Shows the HUD briefly at the selected position")
                         Spacer()
                     }
                 }
 
-                appearanceCard("Voice Visual", systemImage: "waveform") {
-                    Picker("Voice visual", selection: $appearance.voiceVisualStyle) {
-                        ForEach(VoiceVisualStyle.allCases) { style in
-                            Text(style.displayName).tag(style)
-                        }
-                    }
-                    .pickerStyle(.segmented)
-                    .labelsHidden()
-                    Text("Shown while Pearl listens, thinks, and speaks.")
-                        .font(.caption)
-                        .foregroundColor(.secondary)
-                }
-
                 appearanceCard("Motion", systemImage: "wind") {
-                    settingRow("Animation Speed") {
-                        Picker("Animation Speed", selection: $appearance.animationSpeed) {
+                    settingRow("Animation speed") {
+                        Picker("Animation speed", selection: $appearance.animationSpeed) {
                             ForEach(AnimationSpeed.allCases) { speed in
                                 Text(speed.displayName).tag(speed)
                             }
@@ -350,40 +414,50 @@ public struct SettingsView: View {
                     }
                 }
 
+                appearanceCard("Text Size", systemImage: "textformat.size") {
+                    Picker("Text size", selection: $appearance.textScale) {
+                        ForEach(TextScale.allCases) { scale in
+                            Text(scale.displayName).tag(scale)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    Text("Scales text in the HUD, Settings, and Onboarding.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
                 HStack {
                     Spacer()
-                    Button("Reset to Defaults") {
-                        appearance.reset()
-                        state.statusMessage = "Appearance reset to defaults."
+                    Button("Reset to Defaults…") {
+                        state.showResetAlert = true
                     }
-                    .buttonStyle(.glass)
+                    .buttonStyle(.bordered)
+                    .accessibilityHint("Asks for confirmation before resetting appearance settings")
                 }
             }
-            .padding(.vertical, 4)
+            .padding(20)
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
-    }
-
-    // MARK: - Tab: Voice
-    private var voiceTab: some View {
-        VoiceSettingsView()
     }
 
     /// Shown when macOS accessibility settings override the appearance choices.
     private var accessibilityOverrideNotice: some View {
         VStack(alignment: .leading, spacing: 4) {
             if reduceTransparency {
-                Label("Reduce Transparency is on: glass is drawn opaque, so Glass Style and tint have no visible effect.", systemImage: "info.circle")
+                Label("Reduce Transparency is on: glass is drawn opaque, so Glass style and tint have no visible effect.", systemImage: "info.circle")
             }
             if reduceMotion {
-                Label("Reduce Motion is on: HUD animations are disabled, so Animation Speed has no effect.", systemImage: "info.circle")
+                Label("Reduce Motion is on: HUD animations are disabled, so Animation speed has no effect.", systemImage: "info.circle")
             }
         }
         .font(.caption)
-        .foregroundColor(.secondary)
+        .foregroundStyle(.secondary)
         .padding(.horizontal, 4)
         .accessibilityElement(children: .combine)
     }
 
+    /// A top-level glass card. Controls inside use plain styles so glass is never nested.
     @ViewBuilder
     private func appearanceCard<Content: View>(
         _ title: String,
@@ -434,118 +508,63 @@ public struct SettingsView: View {
         .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 
-    // MARK: - Tab 2: Tiers & Models
-    private var tiersAndModelsTab: some View {
+    // MARK: - Pane 5: Privacy & Models
+
+    private var privacyAndModelsPane: some View {
         Form {
             Section(header: Label("Execution Tiers", systemImage: "bolt.shield")) {
-                Toggle("Tier 1: Deterministic Actions (< 1 ms)", isOn: Binding(
+                Toggle("Tier 1: Deterministic actions (under 1 ms)", isOn: Binding(
                     get: { state.deterministicTierEnabled },
                     set: { state.deterministicTierEnabled = $0; saveConfig() }
                 ))
-                Text("Direct native Swift CoreAudio, IOKit, and NSWorkspace actions. Zero token cost and sub-millisecond latency.")
+                Text("Direct native actions for audio, power, and windows. No token cost.")
                     .font(.caption)
-                    .foregroundColor(.secondary)
-                
-                Toggle("Tier 2: Local Foundation Models (< 50 ms)", isOn: Binding(
+                    .foregroundStyle(.secondary)
+
+                Toggle("Tier 2: Local models (under 50 ms)", isOn: Binding(
                     get: { state.localLLMTierEnabled },
                     set: { newValue in
                         state.localLLMTierEnabled = newValue
                         saveConfig()
                     }
                 ))
-                Text("Private local inference via Apple Neural Engine or quantized MLX open-weights.")
+                Text("Private on-device inference with Apple Foundation Models or quantized MLX open-weights.")
                     .font(.caption)
-                    .foregroundColor(.secondary)
-                
-                Toggle("Tier 3: Cloud Frontier Escalation", isOn: Binding(
+                    .foregroundStyle(.secondary)
+
+                Toggle("Tier 3: Cloud frontier escalation", isOn: Binding(
                     get: { state.cloudTierEnabled },
                     set: { state.cloudTierEnabled = $0; saveConfig() }
                 ))
-                Text("Routes complex multi-step reasoning queries to your configured frontier model endpoint.")
+                Text("Sends complex multi-step requests to the model endpoint below. Off keeps everything on this Mac.")
                     .font(.caption)
-                    .foregroundColor(.secondary)
+                    .foregroundStyle(.secondary)
             }
-            
+
             Section(header: Label("Model Configuration", systemImage: "slider.horizontal.3")) {
-                TextField("Fast Model", text: Binding(get: { state.fastModelID }, set: { state.fastModelID = $0 }))
+                TextField("Fast model", text: state.binding(\.fastModelID))
                     .font(.system(.body, design: .monospaced))
-                TextField("Escalation Model", text: Binding(get: { state.escalationModelID }, set: { state.escalationModelID = $0 }))
+                    .accessibilityLabel("Fast model identifier")
+                TextField("Escalation model", text: state.binding(\.escalationModelID))
                     .font(.system(.body, design: .monospaced))
-                TextField("Provider Endpoint", text: Binding(get: { state.modelEndpoint }, set: { state.modelEndpoint = $0 }))
+                    .accessibilityLabel("Escalation model identifier")
+                TextField("Provider endpoint", text: state.binding(\.modelEndpoint))
                     .font(.system(.body, design: .monospaced))
-                
-                Button("Save Model Configuration") {
-                    saveConfig()
-                    state.statusMessage = "Model settings updated."
-                }
-                .buttonStyle(.glassProminent)
-            }
+                    .accessibilityLabel("Provider endpoint URL")
 
-            Section(header: Label("Anthropic API Key", systemImage: "key")) {
-                LabeledContent("Status") {
-                    Text(state.hasAnthropicKey ? "Key set (stored in Keychain)" : "No key set")
-                        .foregroundColor(state.hasAnthropicKey ? .green : .secondary)
-                }
-                SecureField("Paste API key", text: Binding(get: { state.anthropicKeyInput }, set: { state.anthropicKeyInput = $0 }))
-                    .font(.system(.body, design: .monospaced))
-                HStack(spacing: 10) {
-                    Button("Save Key") {
-                        saveAnthropicKey()
-                    }
-                    .buttonStyle(.glassProminent)
-                    .disabled(state.anthropicKeyInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-
-                    Button("Remove Key", role: .destructive) {
-                        removeAnthropicKey()
-                    }
-                    .disabled(!state.hasAnthropicKey)
-
-                    Spacer()
-                }
-                if !state.keyStatusMessage.isEmpty {
-                    Text(state.keyStatusMessage)
-                        .font(.caption)
-                        .foregroundColor(.secondary)
-                }
-            }
-
-            Section(header: Label("Firecrawl API Key", systemImage: "flame")) {
-                LabeledContent("Status") {
-                    Text(state.hasFirecrawlKey ? "Key set (stored in Keychain)" : "No key set")
-                        .foregroundColor(state.hasFirecrawlKey ? .green : .secondary)
-                }
-                SecureField("Paste API key", text: Binding(get: { state.firecrawlKeyInput }, set: { state.firecrawlKeyInput = $0 }))
-                    .font(.system(.body, design: .monospaced))
-                HStack(spacing: 10) {
-                    Button("Save Key") {
-                        saveFirecrawlKey()
-                    }
-                    .buttonStyle(.glassProminent)
-                    .disabled(state.firecrawlKeyInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-
-                    Button("Remove Key", role: .destructive) {
-                        removeFirecrawlKey()
-                    }
-                    .disabled(!state.hasFirecrawlKey)
-
-                    Spacer()
-                }
-                if !state.firecrawlKeyStatusMessage.isEmpty {
-                    Text(state.firecrawlKeyStatusMessage)
-                        .font(.caption)
-                        .foregroundColor(.secondary)
-                }
-            }
-        }
-        .formStyle(.grouped)
-    }
-
-    // MARK: - Tab 3: Spend Caps
-    private var spendCapsTab: some View {
-        Form {
-            Section(header: Label("Hard Budget Protection", systemImage: "shield.lefthalf.filled")) {
                 HStack {
-                    Text("Monthly Spend Cap")
+                    Spacer()
+                    Button("Save Model Configuration") {
+                        saveConfig()
+                        state.statusMessage = "Model settings updated."
+                    }
+                    .buttonStyle(.glassProminent)
+                }
+            }
+
+            Section(header: Label("Spend & Turn Limits", systemImage: "creditcard")) {
+                HStack {
+                    Text("Monthly spend cap")
                     Spacer()
                     Text(String(format: "$%.2f USD", state.monthlySpendCap))
                         .font(.system(.body, design: .monospaced).monospacedDigit())
@@ -562,15 +581,14 @@ public struct SettingsView: View {
                     in: 1.0...50.0,
                     step: 1.0
                 )
-                .accessibilityLabel("Monthly Spend Cap")
-                Text("When cumulative monthly cloud spend reaches this threshold, Pearl strictly locks execution to local Tier 1–2 engines.")
+                .accessibilityLabel("Monthly spend cap")
+                .accessibilityValue(String(format: "%.0f dollars", state.monthlySpendCap))
+                Text("When cloud spend this month reaches the cap, Pearl stays on local Tier 1–2 engines.")
                     .font(.caption)
-                    .foregroundColor(.secondary)
-            }
-            
-            Section(header: Label("Turn Limits", systemImage: "gauge.medium")) {
+                    .foregroundStyle(.secondary)
+
                 Stepper(
-                    "Max Tokens Per Turn: \(state.maxTokensPerTurn)",
+                    "Max tokens per turn: \(state.maxTokensPerTurn)",
                     value: Binding(
                         get: { state.maxTokensPerTurn },
                         set: { newValue in
@@ -582,203 +600,308 @@ public struct SettingsView: View {
                     step: 512
                 )
                 .font(.system(.body).monospacedDigit())
-                
+
                 HStack {
-                    Text("Current Month Estimated Spend")
+                    Text("Estimated spend this month")
                     Spacer()
                     Text(String(format: "$%.4f / $%.2f", state.currentSpendMonth, state.monthlySpendCap))
                         .font(.system(.body, design: .monospaced).monospacedDigit())
-                        .foregroundColor(.secondary)
+                        .foregroundStyle(.secondary)
                 }
                 ProgressView(value: min(state.currentSpendMonth, state.monthlySpendCap), total: max(1.0, state.monthlySpendCap))
+                    .accessibilityLabel("Estimated spend this month")
             }
-        }
-        .formStyle(.grouped)
-    }
-    
-    // MARK: - Tab 4: Memory & Privacy (includes Folders & TCC Permissions)
-    private var memoryAndPrivacyTab: some View {
-        Form {
+
+            apiKeySection(
+                title: "Anthropic API Key",
+                systemImage: "key",
+                hasKey: state.hasAnthropicKey,
+                input: state.binding(\.anthropicKeyInput),
+                message: state.keyStatusMessage,
+                onSave: saveAnthropicKey,
+                onRemove: removeAnthropicKey
+            )
+
+            apiKeySection(
+                title: "Firecrawl API Key",
+                systemImage: "flame",
+                hasKey: state.hasFirecrawlKey,
+                input: state.binding(\.firecrawlKeyInput),
+                message: state.firecrawlKeyStatusMessage,
+                onSave: saveFirecrawlKey,
+                onRemove: removeFirecrawlKey
+            )
+
             Section(header: Label("Approved Folders", systemImage: "folder.badge.gearshape")) {
                 if state.folderEntries.isEmpty {
                     Text("No approved folders configured.")
                         .font(.caption)
-                        .foregroundColor(.secondary)
+                        .foregroundStyle(.secondary)
                 } else {
                     ForEach(state.folderEntries, id: \.id) { entry in
                         folderEntryRow(entry)
                     }
                 }
-                
+
                 HStack(spacing: 10) {
                     Button("Authorize Folder…") {
                         authorizeFolder()
                     }
                     .buttonStyle(.glassProminent)
-                    .accessibilityLabel("Authorize Folder")
-                    
+                    .accessibilityLabel("Authorize folder")
+
                     Button("Revalidate") {
                         revalidateFolders()
                     }
-                    .buttonStyle(.glass)
+                    .buttonStyle(.bordered)
                     .accessibilityLabel("Revalidate approved folder permissions")
-                    
+
                     Spacer()
                 }
-                
+
                 if let errorMsg = state.folderErrorMessage, !errorMsg.isEmpty {
                     HStack(alignment: .top, spacing: 6) {
                         Image(systemName: "exclamationmark.octagon.fill")
-                            .foregroundColor(.red)
+                            .foregroundStyle(.red)
+                            .accessibilityHidden(true)
                         Text(errorMsg)
                             .font(.caption)
-                            .foregroundColor(.red)
+                            .foregroundStyle(.red)
                     }
                     .accessibilityElement(children: .combine)
-                    .accessibilityLabel("Folder authorization error: \(errorMsg)")
                 } else if !state.folderStatusMessage.isEmpty {
                     Text(state.folderStatusMessage)
                         .font(.caption)
-                        .foregroundColor(.green)
+                        .foregroundStyle(.green)
                 }
-                
-                Text("Filesystem tools are confined to approved directories. Sensitive system paths, ~/.ssh, Keychains, and .env files remain permanently blocked.")
+
+                Text("Filesystem tools are limited to approved folders. System paths, ~/.ssh, Keychains, and .env files stay blocked.")
                     .font(.caption)
-                    .foregroundColor(.secondary)
+                    .foregroundStyle(.secondary)
             }
-            
-            Section(header: Label("macOS Permissions (TCC)", systemImage: "checkmark.shield")) {
+
+            Section(header: Label("macOS Permissions", systemImage: "checkmark.shield")) {
                 ForEach(state.tccEntries) { entry in
                     tccPermissionRow(entry)
                 }
-                
+
                 HStack(spacing: 10) {
                     Button("Refresh Status") {
                         refreshTCCPermissions()
                     }
-                    .buttonStyle(.glass)
-                    
+                    .buttonStyle(.bordered)
+
                     Spacer()
-                    
+
                     Button("Open Privacy & Security…") {
                         openSystemSettingsPane("x-apple.systempreferences:com.apple.preference.security?Privacy")
                     }
-                    .buttonStyle(.glass)
+                    .buttonStyle(.bordered)
                 }
             }
-            
-            Section(header: Label("Inspectable Memory Store", systemImage: "externaldrive.badge.checkmark")) {
-                LabeledContent("Active Learned Facts") {
-                    Text("\(state.factCount) facts")
+
+            Section(header: Label("Memory", systemImage: "externaldrive.badge.checkmark")) {
+                LabeledContent("Stored facts") {
+                    Text("\(state.factCount)")
                         .font(.system(.body, design: .monospaced).monospacedDigit())
                 }
-                LabeledContent("Profile Size") {
-                    Text("\(state.profileByteCount) bytes (Schema v\(state.schemaVersion))")
+                LabeledContent("Profile size") {
+                    Text("\(state.profileByteCount) bytes (schema v\(state.schemaVersion))")
                         .font(.system(.body, design: .monospaced).monospacedDigit())
                 }
-                Text("All memory is stored locally in human-readable Markdown format with SQLite FTS5 search. No cloud syncing.")
-                    .font(.caption)
-                    .foregroundColor(.secondary)
-            }
-            
-            Section(header: Label("Memory Data Actions", systemImage: "tray.and.arrow.up")) {
+
+                DisclosureGroup(isExpanded: Binding(
+                    get: { state.showFacts },
+                    set: { newValue in
+                        state.showFacts = newValue
+                        if newValue { loadFacts() }
+                    }
+                )) {
+                    if state.storedFacts.isEmpty {
+                        Text("No stored facts.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        ForEach(state.storedFacts) { fact in
+                            HStack(alignment: .top, spacing: 8) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(fact.content)
+                                        .font(.subheadline)
+                                        .textSelection(.enabled)
+                                    Text("\(fact.source) · \(fact.date)")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                Button(role: .destructive) {
+                                    forgetFact(fact)
+                                } label: {
+                                    Image(systemName: "trash")
+                                }
+                                .buttonStyle(.borderless)
+                                .help("Forget this fact")
+                                .accessibilityLabel("Forget fact: \(fact.content)")
+                            }
+                        }
+                    }
+                } label: {
+                    Text("View stored facts")
+                }
+
                 HStack(spacing: 12) {
-                    Button("Export Memory (JSON)") {
+                    Button("Export Memory (JSON)…") {
                         exportMemoryJSON()
                     }
-                    .buttonStyle(.glass)
-                    
+                    .buttonStyle(.bordered)
+
                     Spacer()
-                    
-                    Button("Forget All (Wipe Memory)", role: .destructive) {
+
+                    Button("Forget All Memory…", role: .destructive) {
                         state.showWipeAlert = true
                     }
-                    .buttonStyle(.glassProminent)
-                    .tint(.red)
+                    .buttonStyle(.bordered)
                 }
-                
+
                 if !state.statusMessage.isEmpty {
                     Text(state.statusMessage)
                         .font(.caption)
-                        .foregroundColor(.green)
+                        .foregroundStyle(.secondary)
                 }
-            }
-            
-            Section(header: Label("Privacy Commitment", systemImage: "hand.raised.shield.fill")) {
-                HStack {
-                    Image(systemName: "hand.raised.shield.fill")
-                        .foregroundColor(Color(nsColor: PearlAppearance.shared.accentColor))
-                    Text("Zero Telemetry Guaranteed")
-                        .fontWeight(.medium)
-                }
-                Text("Pearl contains 0 tracking SDKs, 0 user analytics, and 0 listening daemons. Network egress occurs ONLY to your designated LLM provider.")
+
+                Text("Memory is stored on this Mac in readable Markdown with SQLite search. It is never synced to the cloud.")
                     .font(.caption)
-                    .foregroundColor(.secondary)
+                    .foregroundStyle(.secondary)
+            }
+
+            Section(header: Label("History & Audit Log", systemImage: "list.bullet.rectangle")) {
+                HStack {
+                    Button("Clear Conversation History…", role: .destructive) {
+                        state.showHistoryAlert = true
+                    }
+                    .buttonStyle(.bordered)
+                    Spacer()
+                }
+
+                LabeledContent("Audit log") {
+                    Text(state.auditLogPath)
+                        .font(.system(.caption, design: .monospaced))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .textSelection(.enabled)
+                }
+                HStack {
+                    Button("Reveal Audit Log in Finder") {
+                        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: state.auditLogPath)])
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    Spacer()
+                }
+                Text("Every tool action is recorded in a tamper-evident hash chain.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            Section(header: Label("Privacy", systemImage: "hand.raised.shield.fill")) {
+                Label("Everything runs on this Mac", systemImage: "macbook")
+                    .fontWeight(.medium)
+                Text("Pearl has no analytics or tracking. Network requests go only to the model endpoint you set, and only when Tier 3 is on and under your spend cap.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
         }
         .formStyle(.grouped)
-        .alert("Wipe All Memory?", isPresented: Binding(get: { state.showWipeAlert }, set: { state.showWipeAlert = $0 })) {
-            Button("Cancel", role: .cancel) {}
-            Button("Erase All Facts", role: .destructive) {
-                wipeMemory()
+    }
+
+    /// One API key entry: status, a secure field, and save/remove actions.
+    private func apiKeySection(
+        title: String,
+        systemImage: String,
+        hasKey: Bool,
+        input: Binding<String>,
+        message: String,
+        onSave: @escaping () -> Void,
+        onRemove: @escaping () -> Void
+    ) -> some View {
+        Section(header: Label(title, systemImage: systemImage)) {
+            LabeledContent("Status") {
+                Text(hasKey ? "Key set (stored in Keychain)" : "No key set")
+                    .foregroundStyle(hasKey ? .green : .secondary)
             }
-        } message: {
-            Text("This will permanently delete all stored profile facts and learned user context. This action cannot be undone.")
+            SecureField("Paste API key", text: input)
+                .font(.system(.body, design: .monospaced))
+                .accessibilityLabel(title)
+            HStack(spacing: 10) {
+                Button("Save Key") { onSave() }
+                    .buttonStyle(.bordered)
+                    .disabled(input.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+
+                Button("Remove Key", role: .destructive) { onRemove() }
+                    .buttonStyle(.bordered)
+                    .disabled(!hasKey)
+
+                Spacer()
+            }
+            if !message.isEmpty {
+                Text(message)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
         }
     }
-    
+
     // MARK: - Subviews: Folder & TCC Rows
-    
+
     @ViewBuilder
     private func folderEntryRow(_ entry: ApprovedFolderEntry) -> some View {
         HStack(spacing: 10) {
             folderStatusIcon(for: entry.status)
-            
+
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 6) {
                     Text(entry.displayPath)
                         .font(.subheadline)
                         .fontWeight(.medium)
-                    
+
                     if entry.hasSecurityScopedBookmark {
                         Label("Bookmark", systemImage: "bookmark.fill")
                             .font(.caption2)
-                            .foregroundColor(Color(nsColor: PearlAppearance.shared.accentColor))
+                            .foregroundStyle(Color(nsColor: PearlAppearance.shared.accentColor))
                             .padding(.horizontal, 5)
                             .padding(.vertical, 1)
                             .background(Color(nsColor: PearlAppearance.shared.accentColor).opacity(0.14))
-                            .cornerRadius(4)
+                            .clipShape(RoundedRectangle(cornerRadius: 4))
                     }
-                    
+
                     if entry.isDefault {
                         Text("Default")
                             .font(.caption2)
-                            .foregroundColor(.secondary)
+                            .foregroundStyle(.secondary)
                             .padding(.horizontal, 5)
                             .padding(.vertical, 1)
                             .background(Color.secondary.opacity(0.12))
-                            .cornerRadius(4)
+                            .clipShape(RoundedRectangle(cornerRadius: 4))
                     }
                 }
-                
+
                 Text(entry.canonicalPath)
                     .font(.system(.caption, design: .monospaced))
-                    .foregroundColor(.secondary)
+                    .foregroundStyle(.secondary)
                     .lineLimit(1)
                     .truncationMode(.middle)
             }
-            
+
             Spacer()
-            
+
             if entry.status == .needsAuthorization || entry.status == .bookmarkStale {
                 Button("Authorize…") {
                     authorizeFolder(suggestedURL: URL(fileURLWithPath: entry.canonicalPath))
                 }
-                .buttonStyle(.glass)
+                .buttonStyle(.bordered)
                 .controlSize(.small)
                 .accessibilityLabel("Authorize \(entry.displayPath)")
             }
-            
+
             if !entry.isDefault {
                 Button(role: .destructive) {
                     removeFolder(entry)
@@ -792,51 +915,51 @@ public struct SettingsView: View {
         }
         .padding(.vertical, 2)
     }
-    
+
     @ViewBuilder
     private func folderStatusIcon(for status: FolderAccessStatus) -> some View {
         switch status {
         case .accessible:
             Image(systemName: "checkmark.circle.fill")
-                .foregroundColor(.green)
+                .foregroundStyle(.green)
                 .accessibilityLabel("Accessible")
         case .needsAuthorization:
             Image(systemName: "exclamationmark.triangle.fill")
-                .foregroundColor(.orange)
-                .accessibilityLabel("Needs Authorization")
+                .foregroundStyle(.orange)
+                .accessibilityLabel("Needs authorization")
         case .bookmarkStale:
             Image(systemName: "exclamationmark.triangle.fill")
-                .foregroundColor(.orange)
-                .accessibilityLabel("Bookmark Stale")
+                .foregroundStyle(.orange)
+                .accessibilityLabel("Bookmark stale")
         case .missing:
             Image(systemName: "questionmark.circle")
-                .foregroundColor(.secondary)
-                .accessibilityLabel("Folder Missing")
+                .foregroundStyle(.secondary)
+                .accessibilityLabel("Folder missing")
         }
     }
-    
+
     @ViewBuilder
     private func tccPermissionRow(_ entry: TCCPermissionEntry) -> some View {
         HStack(spacing: 10) {
             Image(systemName: entry.state.symbolName)
-                .foregroundColor(entry.state.tintColor)
+                .foregroundStyle(entry.state.tintColor)
                 .accessibilityLabel(entry.state.label)
-            
+
             VStack(alignment: .leading, spacing: 2) {
                 Text(entry.name)
                     .font(.subheadline)
                     .fontWeight(.medium)
                 Text(entry.description)
                     .font(.caption)
-                    .foregroundColor(.secondary)
+                    .foregroundStyle(.secondary)
             }
-            
+
             Spacer()
-            
+
             Text(entry.state.label)
                 .font(.system(.caption, design: .monospaced))
-                .foregroundColor(entry.state.tintColor)
-            
+                .foregroundStyle(entry.state.tintColor)
+
             if entry.state != .granted {
                 Button(entry.id == "automation" ? "Request…" : "Open Settings…") {
                     if entry.id == "automation" {
@@ -844,16 +967,16 @@ public struct SettingsView: View {
                     }
                     openSystemSettingsPane(entry.settingsURL)
                 }
-                .buttonStyle(.glass)
+                .buttonStyle(.bordered)
                 .controlSize(.small)
                 .accessibilityLabel("Open System Settings for \(entry.name)")
             }
         }
         .padding(.vertical, 2)
     }
-    
+
     // MARK: - Helpers
-    
+
     private func loadConfig() {
         let config = PearlConfig.load()
         state.fastModelID = config.fastModelID
@@ -864,6 +987,8 @@ public struct SettingsView: View {
         state.activePersona = PersonaEngine.shared.activeMode.rawValue
         state.launchAtLoginEnabled = config.launchAtLoginEnabled
         state.localLLMTierEnabled = config.mlxEnabled || config.pccEnabled
+        state.speakResponsesPreference = VoicePreferences.speakResponsesPreference
+        state.followUpWindowEnabled = VoicePreferences.followUpWindowEnabled
         state.currentSpendMonth = SpendCapTracker.shared.currentSpend()
         refreshAnthropicKeyStatus()
         refreshFirecrawlKeyStatus()
@@ -876,7 +1001,7 @@ public struct SettingsView: View {
             }
         }
     }
-    
+
     private func saveConfig() {
         var config = PearlConfig.load()
         config.fastModelID = state.fastModelID
@@ -888,17 +1013,17 @@ public struct SettingsView: View {
         config.launchAtLoginEnabled = state.launchAtLoginEnabled
         config.mlxEnabled = state.localLLMTierEnabled
         config.save()
-        
+
         SpendCapTracker.shared.updateLimits(
             monthlyCapUSD: state.monthlySpendCap,
             maxTokensPerTurn: state.maxTokensPerTurn
         )
     }
-    
+
     private func applyLaunchAtLoginToggle(_ enabled: Bool) {
         state.launchAtLoginEnabled = enabled
         saveConfig()
-        
+
         let result = AppDelegate.setLaunchAtLogin(enabled)
         switch result {
         case .success(let status):
@@ -910,10 +1035,10 @@ public struct SettingsView: View {
             }
         case .failure(let error):
             state.loginItemRequiresApproval = false
-            state.loginItemNotice = "Preference saved. System login item registration requires a bundled Pearl.app (\(error.localizedDescription))."
+            state.loginItemNotice = "Preference saved. Login item registration requires the bundled Pearl.app (\(error.localizedDescription))."
         }
     }
-    
+
     @MainActor
     private func authorizeFolder(suggestedURL: URL? = nil) {
         guard let selectedURL = FilesystemPermissionManager.shared.promptUserToAuthorizeFolder(suggestedURL: suggestedURL) else {
@@ -925,7 +1050,7 @@ public struct SettingsView: View {
         let matched = entries.first(where: { $0.canonicalPath == selectedURL.resolvingSymlinksInPath().path })
         state.folderStatusMessage = "Authorized \(matched?.displayPath ?? selectedURL.lastPathComponent)"
     }
-    
+
     @MainActor
     private func revalidateFolders() {
         let entries = FilesystemPermissionManager.shared.revalidateBookmarks()
@@ -934,7 +1059,7 @@ public struct SettingsView: View {
         let accessibleCount = entries.filter { $0.status == .accessible }.count
         state.folderStatusMessage = "Revalidated \(accessibleCount)/\(entries.count) approved folder(s)."
     }
-    
+
     @MainActor
     private func removeFolder(_ entry: ApprovedFolderEntry) {
         FilesystemPermissionManager.shared.removeApprovedFolder(path: entry.canonicalPath)
@@ -947,13 +1072,13 @@ public struct SettingsView: View {
         state.folderErrorMessage = nil
         state.folderStatusMessage = "Removed \(entry.displayPath)"
     }
-    
+
     @MainActor
     private func refreshFoldersAndPermissions() {
         state.folderEntries = FilesystemPermissionManager.shared.approvedFolderEntries()
         refreshTCCPermissions()
     }
-    
+
     @MainActor
     private func refreshTCCPermissions() {
         state.tccEntries = [
@@ -974,21 +1099,21 @@ public struct SettingsView: View {
             TCCPermissionEntry(
                 id: "screen_recording",
                 name: "Screen Recording",
-                description: "In-memory screen OCR and screenshot capture.",
+                description: "Screen text reading and screenshot capture.",
                 state: PermissionProbe.screenRecording(),
                 settingsURL: PermissionProbe.Pane.screenRecording
             ),
             TCCPermissionEntry(
                 id: "accessibility",
                 name: "Accessibility",
-                description: "Global hotkey and window management controls.",
+                description: "Lets Pearl operate apps for you during agent tasks.",
                 state: PermissionProbe.accessibility(),
                 settingsURL: PermissionProbe.Pane.accessibility
             ),
             TCCPermissionEntry(
                 id: "microphone",
                 name: "Microphone",
-                description: "Low-latency push-to-talk audio capture.",
+                description: "Push-to-talk audio capture.",
                 state: PermissionProbe.microphone(),
                 settingsURL: PermissionProbe.Pane.microphone
             ),
@@ -1008,23 +1133,23 @@ public struct SettingsView: View {
             )
         ]
     }
-    
+
     @MainActor
     private func requestAutomationPermission() {
         _ = PermissionProbe.automation(prompt: true)
         refreshTCCPermissions()
     }
-    
+
     // MARK: - Anthropic API Key (Keychain account "anthropic", service "ai.pearl.keys")
-    
+
     /// Accounts FrontierProvider reads, in order. Removing a key clears all of them.
     private static let anthropicKeyAccounts = ["anthropic", "anthropic_api_key", "frontier_api_key"]
-    
+
     private func refreshAnthropicKeyStatus() {
         let stored = try? KeychainService.shared.loadKey(account: "anthropic")
         state.hasAnthropicKey = !(stored ?? "").isEmpty
     }
-    
+
     private func saveAnthropicKey() {
         let trimmed = state.anthropicKeyInput.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
@@ -1037,7 +1162,7 @@ public struct SettingsView: View {
         }
         refreshAnthropicKeyStatus()
     }
-    
+
     private func removeAnthropicKey() {
         for account in Self.anthropicKeyAccounts {
             try? KeychainService.shared.deleteKey(account: account)
@@ -1046,14 +1171,14 @@ public struct SettingsView: View {
         state.keyStatusMessage = "Anthropic key removed."
         refreshAnthropicKeyStatus()
     }
-    
+
     // MARK: - Firecrawl API Key (Keychain account "firecrawl", service "ai.pearl.keys")
-    
+
     private func refreshFirecrawlKeyStatus() {
         let stored = try? KeychainService.shared.loadKey(account: PearlConfig.firecrawlKeychainAccount)
         state.hasFirecrawlKey = !(stored ?? "").isEmpty
     }
-    
+
     private func saveFirecrawlKey() {
         let trimmed = state.firecrawlKeyInput.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
@@ -1066,7 +1191,7 @@ public struct SettingsView: View {
         }
         refreshFirecrawlKeyStatus()
     }
-    
+
     private func removeFirecrawlKey() {
         do {
             try PearlConfig.clearFirecrawlKey()
@@ -1077,39 +1202,66 @@ public struct SettingsView: View {
         state.firecrawlKeyInput = ""
         refreshFirecrawlKeyStatus()
     }
-    
+
     private func openSystemSettingsPane(_ urlString: String) {
         if let url = URL(string: urlString) {
             NSWorkspace.shared.open(url)
         }
     }
-    
+
+    // MARK: - Memory
+
+    private func makeMemoryViewer() throws -> MemoryViewer {
+        let store = try MemoryStore()
+        let gate = try LearningGate(store: store)
+        return MemoryViewer(store: store, gate: gate)
+    }
+
     private func loadMemoryStats() {
         Task {
             do {
-                let store = try MemoryStore()
-                let gate = try LearningGate(store: store)
-                let viewer = MemoryViewer(store: store, gate: gate)
-                let stats = try await viewer.getStats()
+                let stats = try await makeMemoryViewer().getStats()
                 await MainActor.run {
                     self.state.factCount = stats.factCount
                     self.state.profileByteCount = stats.profileByteCount
                     self.state.schemaVersion = stats.schemaVersion
                 }
             } catch {
-                // Default zero stats if store not initialized yet
+                // Zero stats until the memory store has been created.
             }
         }
     }
-    
+
+    private func loadFacts() {
+        Task {
+            do {
+                let export = try await makeMemoryViewer().exportAll()
+                await MainActor.run { self.state.storedFacts = export.facts }
+            } catch {
+                await MainActor.run { self.state.statusMessage = "Could not read memory: \(error.localizedDescription)" }
+            }
+        }
+    }
+
+    private func forgetFact(_ fact: MemoryFact) {
+        Task {
+            do {
+                _ = try await makeMemoryViewer().forget(factId: fact.id)
+                await MainActor.run {
+                    self.state.storedFacts.removeAll { $0.id == fact.id }
+                    self.state.factCount = max(0, self.state.factCount - 1)
+                    self.state.statusMessage = "Forgot one fact."
+                }
+            } catch {
+                await MainActor.run { self.state.statusMessage = "Could not forget fact: \(error.localizedDescription)" }
+            }
+        }
+    }
+
     private func exportMemoryJSON() {
         Task {
             do {
-                let store = try MemoryStore()
-                let gate = try LearningGate(store: store)
-                let viewer = MemoryViewer(store: store, gate: gate)
-                let json = try await viewer.exportJSON()
-                
+                let json = try await makeMemoryViewer().exportJSON()
                 await MainActor.run {
                     let savePanel = NSSavePanel()
                     savePanel.allowedContentTypes = [.json]
@@ -1126,7 +1278,7 @@ public struct SettingsView: View {
             }
         }
     }
-    
+
     private func wipeMemory() {
         Task {
             do {
@@ -1135,6 +1287,7 @@ public struct SettingsView: View {
                 await MainActor.run {
                     self.state.factCount = 0
                     self.state.profileByteCount = 0
+                    self.state.storedFacts = []
                     self.state.statusMessage = "All memory facts forgotten."
                 }
             } catch {
@@ -1142,6 +1295,13 @@ public struct SettingsView: View {
                     self.state.statusMessage = "Wipe failed: \(error.localizedDescription)"
                 }
             }
+        }
+    }
+
+    private func clearHistory() {
+        Task {
+            await SessionManager.shared.clearSession()
+            await MainActor.run { self.state.statusMessage = "Conversation history cleared." }
         }
     }
 }
