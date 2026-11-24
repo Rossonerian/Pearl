@@ -74,6 +74,16 @@ let package = Package(
             linkerSettings: [
                 .linkedLibrary("sqlite3")
             ]
+        ),
+        .testTarget(
+            name: "PearlVoiceTests",
+            dependencies: ["PearlCore", "PearlVoice"],
+            path: "Tests/PearlVoiceTests"
+        ),
+        .testTarget(
+            name: "PearlMCPTests",
+            dependencies: ["PearlCore", "PearlTools", "PearlMCP"],
+            path: "Tests/PearlMCPTests"
         )
     ]
 )

@@ -385,4 +385,37 @@ final class ComputerUseHardeningTests: XCTestCase {
         XCTAssertTrue(ActionRiskClassifier.canonicalPath("~/Downloads/a.pdf").hasPrefix("/"))
         XCTAssertTrue(ActionRiskClassifier.canonicalPath("file:///Users/me/a.pdf").hasSuffix("/Users/me/a.pdf"))
     }
+
+    // MARK: - 5. Executor URL & Taint Hardening
+
+    func testOpenURLRejectsDangerousSchemes() async throws {
+        let executor = ComputerUseExecutor(settleDelay: 0)
+        let s = snap()
+        for bad in ["file:///etc/passwd", "javascript:alert(1)", "data:text/html,<script>alert(1)</script>", "applescript:do%20shell"] {
+            do {
+                let outcome = try await executor.execute(.openURL(bad), in: s, userConfirmed: true)
+                XCTAssertFalse(outcome.succeeded, "Expected \(bad) to be rejected")
+            } catch {
+                // Rejected upstream by the risk classifier (forbidden) — also acceptable defense in depth.
+            }
+        }
+    }
+
+    func testTaintStateReachesRunTool() async throws {
+        final class DummyObserver: ScreenObserving, @unchecked Sendable {
+            func snapshot() async throws -> ScreenSnapshot {
+                ScreenSnapshot(appName: "Finder", bundleID: "com.apple.finder", windowTitle: nil, elements: [], visibleText: "", source: .accessibility)
+            }
+        }
+        let executor = ComputerUseExecutor(observer: DummyObserver(), settleDelay: 0)
+        let s = snap(app: "Finder", bundle: "com.apple.finder")
+        let tainted = TaintState.tainted(source: "screen", reason: "OCR text")
+        // Unknown tool returns (false, "Unknown tool ...") without touching desktop; verifies execute(..., taintState:) compiles & runs.
+        do {
+            let outcome = try await executor.execute(.runTool(name: "nonexistent_tool", arguments: [:]), in: s, userConfirmed: false, taintState: tainted)
+            XCTAssertFalse(outcome.succeeded)
+        } catch {
+            // Unknown tools are refused (confirmation required / forbidden) rather than executed.
+        }
+    }
 }

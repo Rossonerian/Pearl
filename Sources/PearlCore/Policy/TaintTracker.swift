@@ -64,9 +64,10 @@ public final class TaintTracker: @unchecked Sendable {
     
     /// Helper to determine if an argument contains external network target URLs (potential exfiltration).
     public static func containsExfiltrationURL(args: [String: String]) -> Bool {
+        let schemes = ["http://", "https://", "ftp://", "ftps://", "ws://", "wss://", "sftp://", "ssh://", "mailto:", "data:"]
         for (_, val) in args {
             let lower = val.lowercased()
-            if lower.contains("http://") || lower.contains("https://") {
+            if schemes.contains(where: { lower.contains($0) }) {
                 return true
             }
         }
@@ -93,11 +94,14 @@ public final class TaintTracker: @unchecked Sendable {
             return .allowed
         }
         
-        // 1. Local model cannot execute T3+ tools in tainted context
+        // 1. Local model cannot execute T3+ tools in tainted context unless user-confirmed with matching freshConfirmationArgs
         if providerIsLocal && tool.tier >= .t3WorkspaceChanges {
-            return .denied(
-                reason: "Local model cannot execute T3+ action '\(tool.name)' while context is tainted by \(source): \(reason). Escalation to confirmed planner required."
-            )
+            let argsMatch = userConfirmed && freshConfirmationArgs == args && tool.tier < .t5RawShell
+            if !argsMatch {
+                return .denied(
+                    reason: "Local model cannot execute T3+ action '\(tool.name)' while context is tainted by \(source): \(reason). Escalation to confirmed planner required."
+                )
+            }
         }
         
         // 2. Exfiltration URL fetches are blocked without confirmation
@@ -107,9 +111,9 @@ public final class TaintTracker: @unchecked Sendable {
                     reason: "Exfiltration URL fetch blocked in context tainted by \(source). Explicit user confirmation required showing exact destination: \(args)"
                 )
             }
-            if let confirmedArgs = freshConfirmationArgs, confirmedArgs != args {
+            if freshConfirmationArgs != args {
                 return .confirmationRequired(
-                    reason: "Exfiltration URL arguments modified after confirmation. Re-confirmation required for '\(tool.name)' showing exact arguments: \(args)"
+                    reason: "Exfiltration URL arguments modified or missing after confirmation. Re-confirmation required for '\(tool.name)' showing exact arguments: \(args)"
                 )
             }
         }
@@ -122,10 +126,10 @@ public final class TaintTracker: @unchecked Sendable {
                 )
             }
             
-            // If confirmation was granted, verify arguments have not drifted
-            if let confirmedArgs = freshConfirmationArgs, confirmedArgs != args {
+            // If confirmation was granted, verify arguments are present and have not drifted
+            if freshConfirmationArgs != args {
                 return .confirmationRequired(
-                    reason: "Action arguments modified after confirmation. Re-confirmation required for '\(tool.name)' showing exact arguments: \(args)"
+                    reason: "Action arguments modified or missing after confirmation. Re-confirmation required for '\(tool.name)' showing exact arguments: \(args)"
                 )
             }
         }

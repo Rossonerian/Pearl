@@ -112,4 +112,34 @@ final class PendingOfferTests: XCTestCase {
         let intent = DeterministicRouter().resolve(utterance: "stop the timer")
         XCTAssertEqual(intent?.toolName, "timer")
     }
+
+    // MARK: - Negation handling
+
+    func testOrdinaryQueriesWithDontOrDoNotAreNotCancelled() {
+        for query in [
+            "why don't birds fly",
+            "do not disturb mode on",
+            "I don't know what time it is",
+            "please do not forget to remind me"
+        ] {
+            XCTAssertFalse(AssistantPipeline.isCancellationUtterance(query), query)
+        }
+    }
+
+    func testShortDontAndCancelPhrasesCancel() {
+        for phrase in [
+            "don't",
+            "dont",
+            "do not",
+            "don't do it",
+            "don't do that",
+            "do not do that",
+            "never mind",
+            "cancel",
+            "ignore that",
+            "cancel it"
+        ] {
+            XCTAssertTrue(AssistantPipeline.isCancellationUtterance(phrase), phrase)
+        }
+    }
 }

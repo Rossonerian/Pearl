@@ -21,13 +21,30 @@ public final class PolicyEngine: Sendable {
             return .denied(reason: neverResult.reason ?? "Never-Tier rule violation")
         }
         
-        // 2. T0 Observe is always safe
+        let effectiveTaint = context.taintState ?? TaintTracker.shared.currentState
+
+        // 2. T0 Observe is safe unless tainted with exfiltration URLs
         if tool.tier == .t0Observe {
-            return .allowed
+            if effectiveTaint.isTainted && TaintTracker.containsExfiltrationURL(args: args) {
+                let taintDecision = TaintTracker.shared.evaluate(
+                    tool: tool,
+                    args: args,
+                    providerIsLocal: context.providerIsLocal,
+                    userConfirmed: context.userConfirmed,
+                    freshConfirmationArgs: context.freshConfirmationArgs,
+                    explicitTaintState: effectiveTaint
+                )
+                if case .allowed = taintDecision {
+                    // Fall through so confirmation binding (tool name / args) is still checked below.
+                } else {
+                    return taintDecision
+                }
+            } else {
+                return .allowed
+            }
         }
         
         // 3. Taint tracking evaluation
-        let effectiveTaint = context.taintState.isTainted ? context.taintState : TaintTracker.shared.currentState
         if effectiveTaint.isTainted {
             let taintDecision = TaintTracker.shared.evaluate(
                 tool: tool,
@@ -53,6 +70,9 @@ public final class PolicyEngine: Sendable {
             }
             if let confirmedArgs = context.freshConfirmationArgs, confirmedArgs != args {
                 return .confirmationRequired(reason: "Action arguments modified after confirmation prompt for '\(tool.name)'. Re-confirmation required.")
+            }
+            if tool.tier >= .t4ExternalSideEffects && context.freshConfirmationArgs == nil {
+                return .confirmationRequired(reason: "Fresh confirmation arguments required for '\(tool.name)'.")
             }
         }
         
@@ -108,7 +128,20 @@ public final class PolicyEngine: Sendable {
                     )
                 }
             }
-            let result = try await tool.execute(args: args, context: context)
+            let result: ToolResult
+            do {
+                result = try await tool.execute(args: args, context: context)
+            } catch {
+                await AuditLogger.shared.log(
+                    tool: tool.name,
+                    args: args,
+                    tier: tool.tier,
+                    trustState: context.trustState,
+                    success: false,
+                    outcome: "failure"
+                )
+                throw error
+            }
             
             // Audit log every execution
             await AuditLogger.shared.log(

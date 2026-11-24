@@ -182,14 +182,32 @@ public final class AssistantPipeline: @unchecked Sendable {
         fallbackChain.appleFM.prewarm()
     }
 
+    static func isCancellationUtterance(_ trimmed: String) -> Bool {
+        let lower = trimmed.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let exactCancels: Set<String> = [
+            "cancel", "no", "nope",
+            "don't", "dont", "do not",
+            "don't do it", "dont do it",
+            "don't do that", "dont do that",
+            "do not do that"
+        ]
+        if exactCancels.contains(lower) {
+            return true
+        }
+        let phrasePatterns = ["never mind", "cancel it", "ignore that"]
+        return phrasePatterns.contains { neg in
+            lower == neg || lower.hasPrefix(neg + " ") || lower.hasSuffix(" " + neg) || lower.contains(" " + neg + " ")
+        }
+    }
+
     private func runTurn(request: AssistantRequest, onPartial: (@Sendable (String) -> Void)?) async -> AssistantResponse {
-        var timebaseInfo = mach_timebase_info()
-        mach_timebase_info(&timebaseInfo)
-        let startTime = mach_continuous_time()
+        let clock = ContinuousClock()
+        let startTime = clock.now
 
         func elapsedMs() -> Double {
-            let now = mach_continuous_time()
-            return Double(now - startTime) * Double(timebaseInfo.numer) / Double(timebaseInfo.denom) / 1_000_000.0
+            let duration = clock.now - startTime
+            return Double(duration.components.seconds) * 1000.0
+                + Double(duration.components.attoseconds) / 1_000_000_000_000_000.0
         }
 
         let response = await processCore(request: request, elapsedMs: elapsedMs, onPartial: onPartial)
@@ -201,7 +219,8 @@ public final class AssistantPipeline: @unchecked Sendable {
     private func processCore(
         request: AssistantRequest,
         elapsedMs: () -> Double,
-        onPartial: (@Sendable (String) -> Void)? = nil
+        onPartial: (@Sendable (String) -> Void)? = nil,
+        allowPendingOffer: Bool = true
     ) async -> AssistantResponse {
         // Per-stage timing for the latency log (durations are since the previous mark).
         var stageStart = 0.0
@@ -248,7 +267,8 @@ public final class AssistantPipeline: @unchecked Sendable {
         }
         
         // 2b. Pending offer: a "yes" runs the offer Pearl made last turn; any other utterance drops it.
-        if let pending = pendingOffers.take(sessionID: request.sessionID),
+        if allowPendingOffer,
+           let pending = pendingOffers.take(sessionID: request.sessionID),
            OfferReplyClassifier.isAcceptance(trimmed) {
             let accepted = AssistantRequest(
                 id: request.id,
@@ -259,7 +279,7 @@ public final class AssistantPipeline: @unchecked Sendable {
                 forceEscalation: request.forceEscalation,
                 clientTaintState: request.clientTaintState
             )
-            return await processCore(request: accepted, elapsedMs: elapsedMs, onPartial: onPartial)
+            return await processCore(request: accepted, elapsedMs: elapsedMs, onPartial: onPartial, allowPendingOffer: false)
         }
 
         // 3. Establish provenance and trust
@@ -267,15 +287,8 @@ public final class AssistantPipeline: @unchecked Sendable {
         let effectiveTrust: TrustLevel = (isTrustedOrigin && !request.clientTaintState.isTainted) ? .trusted : .untrusted
         
         // 4. Resolve cancellation and negation
-        let lower = trimmed.lowercased()
-        // "stop", "abort" and "cancel that" are global stops only as the whole utterance (KillSwitchPhrase).
-        let negationPatterns = ["don't", "dont", "do not", "never mind", "cancel it", "ignore that"]
-        let isExactCancel = (lower == "cancel" || lower == "no" || lower == "nope")
         let isGlobalStop = KillSwitchPhrase.isGlobalStop(trimmed)
-        let isMatchedNegation = negationPatterns.contains { neg in
-            lower == neg || lower.hasPrefix(neg + " ") || lower.hasSuffix(" " + neg) || lower.contains(" " + neg + " ")
-        }
-        if isExactCancel || isGlobalStop || isMatchedNegation {
+        if isGlobalStop || Self.isCancellationUtterance(trimmed) {
             await sessionManager.clearPendingClarification(sessionID: request.sessionID)
             if isGlobalStop {
                 KillSwitch.shared.trigger(reason: "User verbal cancellation: '\(trimmed)'")
@@ -496,7 +509,7 @@ public final class AssistantPipeline: @unchecked Sendable {
                     trustState: effectiveTrust,
                     userConfirmed: request.userConfirmed,
                     providerIsLocal: true,
-                    taintState: request.clientTaintState,
+                    taintState: request.clientTaintState.isTainted ? request.clientTaintState : nil,
                     freshConfirmationArgs: request.freshConfirmationArgs
                 )
                 do {
@@ -571,7 +584,7 @@ public final class AssistantPipeline: @unchecked Sendable {
                     trustState: effectiveTrust,
                     userConfirmed: request.userConfirmed,
                     providerIsLocal: true,
-                    taintState: request.clientTaintState,
+                    taintState: request.clientTaintState.isTainted ? request.clientTaintState : nil,
                     freshConfirmationArgs: request.freshConfirmationArgs
                 )
                 
@@ -733,7 +746,7 @@ public final class AssistantPipeline: @unchecked Sendable {
                 trustState: effectiveTrust,
                 userConfirmed: request.userConfirmed,
                 providerIsLocal: modelRes.isLocal,
-                taintState: request.clientTaintState,
+                taintState: request.clientTaintState.isTainted ? request.clientTaintState : nil,
                 freshConfirmationArgs: request.freshConfirmationArgs
             )
             
@@ -1059,7 +1072,7 @@ public final class AssistantPipeline: @unchecked Sendable {
             trustState: effectiveTrust,
             userConfirmed: request.userConfirmed,
             providerIsLocal: true,
-            taintState: request.clientTaintState,
+            taintState: request.clientTaintState.isTainted ? request.clientTaintState : nil,
             freshConfirmationArgs: request.freshConfirmationArgs
         )
         
@@ -1293,7 +1306,7 @@ public final class AssistantPipeline: @unchecked Sendable {
             trustState: effectiveTrust,
             userConfirmed: false,
             providerIsLocal: true,
-            taintState: request.clientTaintState,
+            taintState: request.clientTaintState.isTainted ? request.clientTaintState : nil,
             freshConfirmationArgs: nil
         )
         var sections: [String] = []

@@ -31,7 +31,7 @@ public struct ToolExecutionContext: Sendable {
     public let trustState: TrustLevel
     public let userConfirmed: Bool
     public let providerIsLocal: Bool
-    public let taintState: TaintState
+    public let taintState: TaintState?
     public let freshConfirmationArgs: [String: String]?
     public let freshConfirmationToolName: String?
     
@@ -39,11 +39,12 @@ public struct ToolExecutionContext: Sendable {
         trustState: TrustLevel = .trusted,
         userConfirmed: Bool = false,
         providerIsLocal: Bool = false,
-        taintState: TaintState = .clean,
+        taintState: TaintState? = nil,
         freshConfirmationArgs: [String: String]? = nil,
         freshConfirmationToolName: String? = nil
     ) {
-        self.trustState = taintState.isTainted ? .untrusted : trustState
+        let effectiveTaint = taintState ?? TaintTracker.shared.currentState
+        self.trustState = effectiveTaint.isTainted ? .untrusted : trustState
         self.userConfirmed = userConfirmed
         self.providerIsLocal = providerIsLocal
         self.taintState = taintState

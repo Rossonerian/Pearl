@@ -104,7 +104,7 @@ public final class ModelToolExecutor: Sendable {
             }
             
             // 2. Enforce strict local-model boundary for tainted/untrusted T3+ and T5 raw shell
-            let effectiveTaint = context.taintState.isTainted ? context.taintState : TaintTracker.shared.currentState
+            let effectiveTaint = context.taintState ?? TaintTracker.shared.currentState
             if providerIsLocal {
                 if tool.tier >= .t5RawShell {
                     let tierMsg = "Action denied by security policy: Local model cannot execute T5 raw shell tool '\(tool.name)'."

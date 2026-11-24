@@ -329,7 +329,11 @@ public actor AgentRunner {
             await report(record, .acting, description)
             let outcome: ActionOutcome
             do {
-                outcome = try await executor.execute(action, in: snapshot, userConfirmed: userConfirmed)
+                // nil (not .clean) when untainted so the global tracker still applies.
+                let runTaint: TaintState? = tainted
+                    ? .tainted(source: "agent_screen", reason: "Screen or external content observed during agent run")
+                    : nil
+                outcome = try await executor.execute(action, in: snapshot, userConfirmed: userConfirmed, taintState: runTaint)
             } catch {
                 outcome = ActionOutcome(succeeded: false, message: "Execution error: \(error.localizedDescription)", snapshotAfter: nil)
             }

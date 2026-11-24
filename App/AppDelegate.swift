@@ -223,8 +223,10 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
 
         // Push-to-talk capture failures surface on the HUD instead of being swallowed.
         PushToTalkController.shared.onCaptureFailed = { [weak self] _ in
-            self?.hudPanel.showPill(text: "Microphone unavailable", thinking: false)
-            self?.hudPanel.scheduleAutoLeave(after: 3.0, dismissOnAppSwitch: true)
+            DispatchQueue.main.async {
+                self?.hudPanel.showPill(text: "Microphone unavailable", thinking: false)
+                self?.hudPanel.scheduleAutoLeave(after: 3.0, dismissOnAppSwitch: true)
+            }
         }
 
         // 4. Register Native Typed Tools, Revalidate Folder Bookmarks & Bind Memory Provider
@@ -254,20 +256,28 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         // 6. Voice pipeline: turn session (factory engine + endpointing), TTS callbacks, stored voice preferences
         VoicePreferences.applyToRuntime()
         voice.onLevel = { [weak self] level in
-            self?.hudPanel.setVoiceLevel(Double(level))
-            self?.noteFollowUpSpeech(level)
+            DispatchQueue.main.async {
+                self?.hudPanel.setVoiceLevel(Double(level))
+                self?.noteFollowUpSpeech(level)
+            }
         }
         voice.onFinal = { [weak self] transcript in
-            self?.handleVoiceFinal(transcript)
+            DispatchQueue.main.async {
+                self?.handleVoiceFinal(transcript)
+            }
         }
         voice.onError = { [weak self] error in
             NSLog("[Pearl] Speech recognizer notice: %@", error.localizedDescription)
             // Keep whatever was heard; an empty turn returns to standby.
-            self?.voice.complete()
+            DispatchQueue.main.async {
+                self?.voice.complete()
+            }
         }
 
         SpeechSynthesizerService.shared.onSpeakingLevel = { [weak self] level in
-            self?.hudPanel.setVoiceLevel(Double(level))
+            DispatchQueue.main.async {
+                self?.hudPanel.setVoiceLevel(Double(level))
+            }
         }
         SpeechSynthesizerService.shared.onPlaybackFinished = { [weak self] in
             DispatchQueue.main.async {
@@ -287,7 +297,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         
         BargeInController.shared.onBargeInTriggered = { [weak self] in
-            self?.hudPanel.showPill(text: "Listening...", thinking: false)
+            DispatchQueue.main.async {
+                self?.hudPanel.showPill(text: "Listening...", thinking: false)
+            }
         }
         
         // Request speech & audio permissions asynchronously if needed

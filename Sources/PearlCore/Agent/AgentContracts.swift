@@ -112,6 +112,15 @@ public protocol ActionExecuting: Sendable {
     /// `userConfirmed` is true only when the human approved this exact .confirm action via AgentHumanChannel.
     /// Implementations must refuse .confirm actions when it is false.
     func execute(_ action: AgentAction, in snapshot: ScreenSnapshot, userConfirmed: Bool) async throws -> ActionOutcome
+    /// Taint-aware variant: `taintState` is the per-run taint (nil = fall back to the global tracker).
+    /// Default forwards to the 3-argument form; executors that enforce taint should override it.
+    func execute(_ action: AgentAction, in snapshot: ScreenSnapshot, userConfirmed: Bool, taintState: TaintState?) async throws -> ActionOutcome
+}
+
+extension ActionExecuting {
+    public func execute(_ action: AgentAction, in snapshot: ScreenSnapshot, userConfirmed: Bool, taintState: TaintState?) async throws -> ActionOutcome {
+        try await execute(action, in: snapshot, userConfirmed: userConfirmed)
+    }
 }
 
 /// Chooses the next action. Implemented in PearlCore/Agent (Apple FM guided generation).

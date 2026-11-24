@@ -146,7 +146,11 @@ final class PolicyEngineTests: XCTestCase {
             return XCTFail("Expected .confirmationRequired for T4 without confirmation")
         }
         
-        let confirmed = ToolExecutionContext(trustState: .trusted, userConfirmed: true)
+        let confirmed = ToolExecutionContext(
+            trustState: .trusted,
+            userConfirmed: true,
+            freshConfirmationArgs: ["to": "test@example.com"]
+        )
         let d2 = policyEngine.evaluate(tool: tool, args: ["to": "test@example.com"], context: confirmed)
         guard case .allowed = d2 else {
             return XCTFail("Expected .allowed for T4 with user confirmation")
@@ -161,7 +165,11 @@ final class PolicyEngineTests: XCTestCase {
             return XCTFail("Expected .confirmationRequired for T5 without confirmation")
         }
         
-        let confirmed = ToolExecutionContext(trustState: .trusted, userConfirmed: true)
+        let confirmed = ToolExecutionContext(
+            trustState: .trusted,
+            userConfirmed: true,
+            freshConfirmationArgs: ["command": "echo hello"]
+        )
         let d2 = policyEngine.evaluate(tool: tool, args: ["command": "echo hello"], context: confirmed)
         guard case .allowed = d2 else {
             return XCTFail("Expected .allowed for T5 with user confirmation")
@@ -348,5 +356,92 @@ final class PolicyEngineTests: XCTestCase {
         XCTAssertFalse(executedBox.value, "NeverTier tool must never execute even if user confirmed")
         XCTAssertFalse(result.success)
         XCTAssertTrue(result.message.contains("Action denied by security policy"))
+    }
+
+    // MARK: - P0 Security Hardening
+
+    func testExplicitCleanTaintIgnoresSharedTracker() {
+        TaintTracker.shared.markTainted(source: "web", reason: "Untrusted page")
+        let tool = MockTool(name: "write_file", tier: .t3WorkspaceChanges)
+        let context = ToolExecutionContext(
+            trustState: .trusted,
+            userConfirmed: false,
+            providerIsLocal: true,
+            taintState: .clean
+        )
+        let decision = policyEngine.evaluate(tool: tool, args: ["path": "/tmp/clean.txt"], context: context)
+        guard case .allowed = decision else {
+            return XCTFail("Expected .allowed when taintState is explicitly .clean, got \(decision)")
+        }
+    }
+
+    func testConfirmedWithoutFreshArgsRejectedOnT4AndTainted() {
+        let t4Tool = MockTool(name: "send_email", tier: .t4ExternalSideEffects)
+        let t4Context = ToolExecutionContext(trustState: .trusted, userConfirmed: true, freshConfirmationArgs: nil)
+        let d1 = policyEngine.evaluate(tool: t4Tool, args: ["to": "a@b.com"], context: t4Context)
+        guard case .confirmationRequired = d1 else {
+            return XCTFail("Expected .confirmationRequired for T4 without freshConfirmationArgs, got \(d1)")
+        }
+
+        let t3Tool = MockTool(name: "write_file", tier: .t3WorkspaceChanges)
+        let taintedContext = ToolExecutionContext(
+            trustState: .untrusted,
+            userConfirmed: true,
+            providerIsLocal: false,
+            taintState: .tainted(source: "mail", reason: "Untrusted body"),
+            freshConfirmationArgs: nil
+        )
+        let d2 = policyEngine.evaluate(tool: t3Tool, args: ["path": "/tmp/a.txt"], context: taintedContext)
+        guard case .confirmationRequired = d2 else {
+            return XCTFail("Expected .confirmationRequired for tainted T3 without freshConfirmationArgs, got \(d2)")
+        }
+    }
+
+    func testThrowingToolWritesFailureAuditAndRethrows() async {
+        struct BoomError: Error {}
+        let tool = MockTool(name: "throwing_tool", tier: .t1Reversible, executeHandler: { _, _ in
+            throw BoomError()
+        })
+        let context = ToolExecutionContext(trustState: .trusted, userConfirmed: false)
+        do {
+            _ = try await policyEngine.execute(tool: tool, args: ["k": "v"], context: context)
+            XCTFail("Expected BoomError to be rethrown")
+        } catch is BoomError {
+            // Expected
+        } catch {
+            XCTFail("Unexpected error: \(error)")
+        }
+    }
+
+    func testExfiltrationSchemesBlockedWhenTainted() {
+        let tool = MockTool(name: "fetch_data", tier: .t0Observe)
+        let taintedContext = ToolExecutionContext(
+            trustState: .untrusted,
+            userConfirmed: false,
+            taintState: .tainted(source: "web", reason: "Injected")
+        )
+        for url in ["ftp://evil.test/x", "ws://evil.test/sock", "mailto:attacker@evil.test"] {
+            let decision = policyEngine.evaluate(tool: tool, args: ["target": url], context: taintedContext)
+            guard case .confirmationRequired = decision else {
+                XCTFail("Expected .confirmationRequired for \(url) when tainted, got \(decision)")
+                continue
+            }
+        }
+    }
+
+    func testConfirmedLocalT3WithMatchingArgsAllowedWhenTainted() {
+        let tool = MockTool(name: "write_file", tier: .t3WorkspaceChanges)
+        let args = ["path": "/tmp/confirmed.txt"]
+        let context = ToolExecutionContext(
+            trustState: .untrusted,
+            userConfirmed: true,
+            providerIsLocal: true,
+            taintState: .tainted(source: "mail", reason: "Untrusted body"),
+            freshConfirmationArgs: args
+        )
+        let decision = policyEngine.evaluate(tool: tool, args: args, context: context)
+        guard case .allowed = decision else {
+            return XCTFail("Expected .allowed for confirmed local T3 with matching args, got \(decision)")
+        }
     }
 }

@@ -80,6 +80,10 @@ public final class ComputerUseExecutor: ActionExecuting, @unchecked Sendable {
     /// `userConfirmed` is true only when the human approved this exact .confirm action.
     /// .forbidden actions are refused always; .confirm actions are refused unless `userConfirmed` is true.
     public func execute(_ action: AgentAction, in snapshot: ScreenSnapshot, userConfirmed: Bool) async throws -> ActionOutcome {
+        try await execute(action, in: snapshot, userConfirmed: userConfirmed, taintState: nil)
+    }
+
+    public func execute(_ action: AgentAction, in snapshot: ScreenSnapshot, userConfirmed: Bool, taintState: TaintState?) async throws -> ActionOutcome {
         let prepared = Self.canonicalized(action)
         let assessment = assessment(for: prepared, in: snapshot)
         switch assessment.risk {
@@ -98,7 +102,7 @@ public final class ComputerUseExecutor: ActionExecuting, @unchecked Sendable {
         }
 
         recordAction(prepared)
-        let (succeeded, message) = try await perform(prepared, in: snapshot, userConfirmed: userConfirmed, pid: pid)
+        let (succeeded, message) = try await perform(prepared, in: snapshot, userConfirmed: userConfirmed, taintState: taintState, pid: pid)
 
         var after: ScreenSnapshot?
         if observesScreen(prepared) {
@@ -259,25 +263,83 @@ public final class ComputerUseExecutor: ActionExecuting, @unchecked Sendable {
 
     // MARK: - Dispatch
 
-    private func perform(_ action: AgentAction, in snapshot: ScreenSnapshot, userConfirmed: Bool, pid: pid_t?) async throws -> (Bool, String) {
+    private func perform(_ action: AgentAction, in snapshot: ScreenSnapshot, userConfirmed: Bool, taintState: TaintState?, pid: pid_t?) async throws -> (Bool, String) {
         switch action {
         case .openApp(let name):
-            let result = try await AppTool().execute(args: ["app": name], context: ToolExecutionContext())
+            let context = ToolExecutionContext(
+                userConfirmed: userConfirmed,
+                providerIsLocal: true,
+                taintState: taintState,
+                freshConfirmationArgs: userConfirmed ? ["app": name] : nil,
+                freshConfirmationToolName: userConfirmed ? "open_app" : nil
+            )
+            let result = try await policyEngine.execute(tool: AppTool(), args: ["app": name], context: context)
             return (result.success, result.message)
 
         case .openURL(let raw):
             guard let url = URL(string: raw) else {
                 throw ComputerUseError.invalidArgument("'\(raw)' is not a URL")
             }
+            let scheme = url.scheme?.lowercased() ?? ""
+            let effectiveTaint = taintState ?? TaintTracker.shared.currentState
+            let trust: TrustLevel = effectiveTaint.isTainted ? .untrusted : .trusted
+            guard scheme == "http" || scheme == "https" else {
+                await AuditLogger.shared.log(
+                    tool: "computer_use_open_url",
+                    args: ["url": raw],
+                    tier: .t4ExternalSideEffects,
+                    trustState: trust,
+                    success: false,
+                    outcome: "denied"
+                )
+                return (false, "Blocked URL scheme '\(scheme)': only http and https URLs are allowed.")
+            }
+            if effectiveTaint.isTainted && !userConfirmed {
+                await AuditLogger.shared.log(
+                    tool: "computer_use_open_url",
+                    args: ["url": raw],
+                    tier: .t4ExternalSideEffects,
+                    trustState: trust,
+                    success: false,
+                    outcome: "confirmation_required"
+                )
+                return (false, "Opening URLs requires confirmation while context is tainted by untrusted content.")
+            }
             let opened = NSWorkspace.shared.open(url)
+            await AuditLogger.shared.log(
+                tool: "computer_use_open_url",
+                args: ["url": raw],
+                tier: .t1Reversible,
+                trustState: trust,
+                success: opened,
+                outcome: opened ? "success" : "failure"
+            )
             return (opened, opened ? "Opened \(url.absoluteString)." : "Could not open \(url.absoluteString).")
 
         case .openFile(let path):
+            let effectiveTaint = taintState ?? TaintTracker.shared.currentState
+            let trust: TrustLevel = effectiveTaint.isTainted ? .untrusted : .trusted
             do {
                 let canonical = try fileValidator.validateApprovedPath(path, requireExisting: true)
                 let opened = NSWorkspace.shared.open(URL(fileURLWithPath: canonical))
+                await AuditLogger.shared.log(
+                    tool: "computer_use_open_file",
+                    args: ["path": canonical],
+                    tier: .t1Reversible,
+                    trustState: trust,
+                    success: opened,
+                    outcome: opened ? "success" : "failure"
+                )
                 return (opened, opened ? "Opened \(canonical)." : "Could not open \(canonical).")
             } catch {
+                await AuditLogger.shared.log(
+                    tool: "computer_use_open_file",
+                    args: ["path": path],
+                    tier: .t1Reversible,
+                    trustState: trust,
+                    success: false,
+                    outcome: "denied"
+                )
                 return (false, "Cannot open '\(path)': \(error.localizedDescription)")
             }
 
@@ -326,7 +388,7 @@ public final class ComputerUseExecutor: ActionExecuting, @unchecked Sendable {
             }
 
         case .selectMenu(let path):
-            return try selectMenu(path, pid: try requirePID(pid))
+            return try await selectMenu(path, pid: try requirePID(pid))
 
         case .keyShortcut(let raw):
             guard let chord = KeyShortcutParser.parse(raw) else {
@@ -351,7 +413,7 @@ public final class ComputerUseExecutor: ActionExecuting, @unchecked Sendable {
             let context = ToolExecutionContext(
                 userConfirmed: userConfirmed,
                 providerIsLocal: true,
-                taintState: TaintTracker.shared.currentState,
+                taintState: taintState,
                 freshConfirmationArgs: userConfirmed ? arguments : nil,
                 freshConfirmationToolName: userConfirmed ? name : nil
             )
@@ -406,7 +468,7 @@ public final class ComputerUseExecutor: ActionExecuting, @unchecked Sendable {
 
     // MARK: - Menus
 
-    private func selectMenu(_ path: [String], pid: pid_t) throws -> (Bool, String) {
+    private func selectMenu(_ path: [String], pid: pid_t) async throws -> (Bool, String) {
         guard !path.isEmpty else { throw ComputerUseError.invalidArgument("Menu path is empty") }
         let app = AXUIElementCreateApplication(pid)
         guard let menuBar = AXTreeWalker.element(app, "AXMenuBar") else {
@@ -425,7 +487,7 @@ public final class ComputerUseExecutor: ActionExecuting, @unchecked Sendable {
             }
             // Opening an intermediate menu reveals its submenu.
             _ = AXUIElementPerformAction(item, "AXPress" as CFString)
-            Thread.sleep(forTimeInterval: 0.08)
+            try await Task.sleep(nanoseconds: 80_000_000)
             guard let submenu = AXTreeWalker.children(item, "AXChildren").first(where: { AXTreeWalker.string($0, "AXRole") == "AXMenu" }) else {
                 return (false, "Menu item not found: \(path.joined(separator: " > "))")
             }
