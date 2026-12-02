@@ -112,6 +112,7 @@ public actor MemoryStore {
     }
     
     public func setProfile(_ content: String) async throws {
+        let content = MemoryRedactor.redact(content)
         let byteCount = content.utf8.count
         let tokenCount = estimateTokenCount(content)
         
