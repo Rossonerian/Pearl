@@ -97,8 +97,13 @@ public final class SettingsViewModel {
     public var escalationModelID = "claude-sonnet-5-5"
     public var modelEndpoint = "https://api.anthropic.com/v1/messages"
     public var monthlySpendCap: Double = 10.0
+    /// 0 means no daily cap.
+    public var dailySpendCap: Double = 0.0
     public var maxTokensPerTurn: Int = 4096
     public var currentSpendMonth: Double = 0.0
+    public var currentSpendToday: Double = 0.0
+    /// Caps at or above `SpendCapTracker.warningFraction`, e.g. "Daily cap at 85%".
+    public var capWarnings: [String] = []
     public var factCount: Int = 0
     public var profileByteCount: Int = 0
     public var schemaVersion: Int = 1
@@ -587,6 +592,30 @@ public struct SettingsView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
 
+                HStack {
+                    Text("Daily spend cap")
+                    Spacer()
+                    Text(state.dailySpendCap > 0 ? String(format: "$%.2f USD", state.dailySpendCap) : "Off")
+                        .font(.system(.body, design: .monospaced).monospacedDigit())
+                        .fontWeight(.semibold)
+                }
+                Slider(
+                    value: Binding(
+                        get: { state.dailySpendCap },
+                        set: { newValue in
+                            state.dailySpendCap = newValue
+                            saveConfig()
+                        }
+                    ),
+                    in: 0.0...20.0,
+                    step: 1.0
+                )
+                .accessibilityLabel("Daily spend cap")
+                .accessibilityValue(state.dailySpendCap > 0 ? String(format: "%.0f dollars", state.dailySpendCap) : "Off")
+                Text("Optional. When today's cloud spend reaches it, Pearl stays local until midnight.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+
                 Stepper(
                     "Max tokens per turn: \(state.maxTokensPerTurn)",
                     value: Binding(
@@ -610,6 +639,20 @@ public struct SettingsView: View {
                 }
                 ProgressView(value: min(state.currentSpendMonth, state.monthlySpendCap), total: max(1.0, state.monthlySpendCap))
                     .accessibilityLabel("Estimated spend this month")
+                if state.dailySpendCap > 0 {
+                    HStack {
+                        Text("Estimated spend today")
+                        Spacer()
+                        Text(String(format: "$%.4f / $%.2f", state.currentSpendToday, state.dailySpendCap))
+                            .font(.system(.body, design: .monospaced).monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                ForEach(state.capWarnings, id: \.self) { warning in
+                    Label(warning, systemImage: "exclamationmark.triangle")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                }
             }
 
             apiKeySection(
@@ -983,6 +1026,7 @@ public struct SettingsView: View {
         state.escalationModelID = config.escalationModelID
         state.modelEndpoint = config.modelProviderEndpoint
         state.monthlySpendCap = config.monthlySpendCapUSD
+        state.dailySpendCap = config.dailySpendCapUSD
         state.maxTokensPerTurn = config.maxTokensPerTurn
         state.activePersona = PersonaEngine.shared.activeMode.rawValue
         state.launchAtLoginEnabled = config.launchAtLoginEnabled
@@ -990,6 +1034,7 @@ public struct SettingsView: View {
         state.speakResponsesPreference = VoicePreferences.speakResponsesPreference
         state.followUpWindowEnabled = VoicePreferences.followUpWindowEnabled
         state.currentSpendMonth = SpendCapTracker.shared.currentSpend()
+        refreshSpendStatus()
         refreshAnthropicKeyStatus()
         refreshFirecrawlKeyStatus()
 
@@ -1008,16 +1053,24 @@ public struct SettingsView: View {
         config.escalationModelID = state.escalationModelID
         config.modelProviderEndpoint = state.modelEndpoint
         config.monthlySpendCapUSD = state.monthlySpendCap
+        config.dailySpendCapUSD = state.dailySpendCap
         config.maxTokensPerTurn = state.maxTokensPerTurn
         config.activePersona = state.activePersona
         config.launchAtLoginEnabled = state.launchAtLoginEnabled
         config.mlxEnabled = state.localLLMTierEnabled
         config.save()
 
-        SpendCapTracker.shared.updateLimits(
-            monthlyCapUSD: state.monthlySpendCap,
-            maxTokensPerTurn: state.maxTokensPerTurn
-        )
+        SpendCapTracker.shared.apply(config)
+        refreshSpendStatus()
+    }
+
+    private func refreshSpendStatus() {
+        let tracker = SpendCapTracker.shared
+        state.currentSpendToday = tracker.currentDailySpend()
+        state.capWarnings = tracker.capsNearingLimit().map { usage in
+            let name = usage.period == .day ? "Daily" : "Monthly"
+            return "\(name) cap at \(Int((usage.fraction * 100).rounded(.down)))%"
+        }
     }
 
     private func applyLaunchAtLoginToggle(_ enabled: Bool) {

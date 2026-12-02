@@ -120,6 +120,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         NSApplication.shared.setActivationPolicy(.accessory)
         
         let config = PearlConfig.load()
+        // Spend caps from config.json apply from launch, not only after Settings is saved.
+        SpendCapTracker.shared.apply(config)
         
         // 1. Initialize pre-created floating HUD pill
         hudPanel = HUDPanel()
