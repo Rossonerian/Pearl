@@ -18,6 +18,8 @@ public struct PearlConfig: Codable, Sendable {
     public var monthlySpendCapUSD: Double
     /// Daily cloud spend cap in USD. 0 means no daily cap.
     public var dailySpendCapUSD: Double
+    /// Tools offered to the on-device Apple model. Read when Pearl starts.
+    public var localModelTools: ToolSelection
     public var maxTokensPerTurn: Int
     public var pccEnabled: Bool
     public var mlxEnabled: Bool
@@ -37,7 +39,7 @@ public struct PearlConfig: Codable, Sendable {
     enum CodingKeys: String, CodingKey {
         case version, hotkey, socketPath, fastModelID, escalationModelID, modelProviderEndpoint, voiceLocale, preferredVoice, bargeInEnabled, pushToTalkDefault, maxContextTokens, memoryDirectory, monthlySpendCapUSD, maxTokensPerTurn, pccEnabled, mlxEnabled, mlxModelID, mlxIdleUnloadSeconds, allowedFolders, quietHoursStart, quietHoursEnd, autoLeaveSeconds
         case activePersona, vaultPath, outputDirectoryPath, subBotMaxConcurrency, firecrawlApiKey, launchAtLoginEnabled
-        case dailySpendCapUSD
+        case dailySpendCapUSD, localModelTools
     }
     
     public static let currentVersion = "3.3.0"
@@ -57,6 +59,7 @@ public struct PearlConfig: Codable, Sendable {
         memoryDirectory: String = ("~/.pearl/memory" as NSString).expandingTildeInPath,
         monthlySpendCapUSD: Double = 10.0,
         dailySpendCapUSD: Double = 0.0,
+        localModelTools: ToolSelection = .all,
         maxTokensPerTurn: Int = 4096,
         pccEnabled: Bool = false,
         mlxEnabled: Bool = false,
@@ -87,6 +90,7 @@ public struct PearlConfig: Codable, Sendable {
         self.memoryDirectory = memoryDirectory
         self.monthlySpendCapUSD = monthlySpendCapUSD
         self.dailySpendCapUSD = dailySpendCapUSD
+        self.localModelTools = localModelTools
         self.maxTokensPerTurn = maxTokensPerTurn
         self.pccEnabled = pccEnabled
         self.mlxEnabled = mlxEnabled
@@ -120,6 +124,7 @@ public struct PearlConfig: Codable, Sendable {
         self.memoryDirectory = try container.decodeIfPresent(String.self, forKey: .memoryDirectory) ?? ("~/.pearl/memory" as NSString).expandingTildeInPath
         self.monthlySpendCapUSD = try container.decodeIfPresent(Double.self, forKey: .monthlySpendCapUSD) ?? 10.0
         self.dailySpendCapUSD = try container.decodeIfPresent(Double.self, forKey: .dailySpendCapUSD) ?? 0.0
+        self.localModelTools = try container.decodeIfPresent(ToolSelection.self, forKey: .localModelTools) ?? .all
         self.maxTokensPerTurn = try container.decodeIfPresent(Int.self, forKey: .maxTokensPerTurn) ?? 4096
         self.pccEnabled = try container.decodeIfPresent(Bool.self, forKey: .pccEnabled) ?? false
         self.mlxEnabled = try container.decodeIfPresent(Bool.self, forKey: .mlxEnabled) ?? false

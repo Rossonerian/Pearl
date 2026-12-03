@@ -276,7 +276,12 @@ public final class AppleFMProvider: ModelProvider, @unchecked Sendable {
     private let sessionLock = NSLock()
     private var sessionCache = FMSessionCache<LanguageModelSession>(capacity: 8)
 
-    public init() {}
+    /// Tools the on-device model may see and propose (`localModelTools` in config.json).
+    public let toolSelection: ToolSelection
+
+    public init(toolSelection: ToolSelection = PearlConfig.load().localModelTools) {
+        self.toolSelection = toolSelection
+    }
 
     public var isAvailable: Bool {
         if isSimulatedUnavailable { return false }
@@ -327,7 +332,8 @@ public final class AppleFMProvider: ModelProvider, @unchecked Sendable {
                 let intentSession = LanguageModelSession(model: model, instructions: Self.intentInstructions(for: candidates))
                 let options = GenerationOptions(temperature: 0, maximumResponseTokens: Self.intentTokenCap)
                 let res = try await intentSession.respond(to: prompt, options: options)
-                let toolCalls = parseToolCalls(from: res.content)
+                // A call to a tool outside the selection is dropped; with none left the turn is conversational.
+                let toolCalls = parseToolCalls(from: res.content).filter { toolSelection.permits($0.toolName) }
                 fmLatencyLog.info("apple-fm intent pass \(latencyMs(since: intentStart), privacy: .public)ms candidates=\(candidates.count, privacy: .public)")
                 if !toolCalls.isEmpty {
                     for call in toolCalls {
@@ -546,6 +552,15 @@ public final class AppleFMProvider: ModelProvider, @unchecked Sendable {
     // MARK: Intent pass helpers
 
     private func buildToolEntries() -> [FMToolEntry] {
+        Self.selectedEntries(allEntries(), selection: toolSelection)
+    }
+
+    static func selectedEntries(_ entries: [FMToolEntry], selection: ToolSelection) -> [FMToolEntry] {
+        guard !selection.isUnrestricted else { return entries }
+        return entries.filter { selection.permits($0.name) }
+    }
+
+    private func allEntries() -> [FMToolEntry] {
         let exposed = CentralToolCatalog.shared.exposedTools(for: .nativeAssistant)
         if exposed.isEmpty {
             return Self.fallbackToolSignatures.map { FMToolEntry(signature: $0) }
