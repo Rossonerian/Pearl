@@ -303,6 +303,7 @@ public actor FTSIndex {
     public func upsert(item: MemoryItem) throws -> MemoryItem {
         try ensureDatabaseOpen()
         guard let db = db else { throw MemoryError.databaseError("Database not open") }
+        let item = MemoryRedactor.redacted(item)
         try Self.insertItemStatic(item, into: db)
         return item
     }
@@ -335,7 +336,9 @@ public actor FTSIndex {
         
         sqlite3_bind_text(stmt, 1, (item.id as NSString).utf8String, -1, nil)
         sqlite3_bind_text(stmt, 2, (item.category.rawValue as NSString).utf8String, -1, nil)
-        sqlite3_bind_text(stmt, 3, (item.content as NSString).utf8String, -1, nil)
+        // Every write to `memories` passes here, so no credential reaches the database or the Markdown exports.
+        let content = MemoryRedactor.redact(item.content)
+        sqlite3_bind_text(stmt, 3, (content as NSString).utf8String, -1, nil)
         sqlite3_bind_text(stmt, 4, (item.source as NSString).utf8String, -1, nil)
         sqlite3_bind_text(stmt, 5, (item.provenance as NSString).utf8String, -1, nil)
         sqlite3_bind_double(stmt, 6, item.confidence)
@@ -561,6 +564,8 @@ public actor FTSIndex {
     @discardableResult
     public func saveOrCorrect(item: MemoryItem) throws -> (item: MemoryItem, wasCorrected: Bool) {
         try ensureDatabaseOpen()
+        // Redact first so duplicate and correction checks compare what is actually stored.
+        let item = MemoryRedactor.redacted(item)
         
         let existingItems = getAllItems(category: item.category)
         let normNewContent = EntityExtractor.normalizeContent(item.content)

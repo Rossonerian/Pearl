@@ -226,7 +226,7 @@ func printUsage() {
     print("""
     Pearl CLI (v\(PearlConfig.currentVersion))
     Usage:
-      pearl ask <query> [--session <id>]        Send natural-language command or query to Pearl
+      pearl ask <query> [--session <id>] [--json]  Send natural-language command or query to Pearl
       pearl "<command>"                         Shorthand for `pearl ask "<command>"`
       pearl tools list [--json]                 List live registered tools, tiers, and surface exposure
       pearl tools inspect <name> [--json]       Inspect schema, arguments, TCC, tier, and registration
@@ -260,6 +260,9 @@ func printUsage() {
 
     Flags:
       --session <id>  Keep follow-ups in one conversation (used by ask and the default command)
+      --json          ask: print one JSON object (ok, message, needsConfirmation, handledBy, exitCode)
+
+    ask exit codes: 0 done, 1 failed or refused, 3 needs approval (nothing was run)
       --confirm, -y   Pre-approve tasks delete (in-process). Ignored by `ask`: confirmations for
                       running Pearl happen in the HUD; offline, interactive terminals prompt "Confirm execution? [y/N]: "
     """)
@@ -723,10 +726,12 @@ func warnIfAskConfirmIgnored(_ hasFlag: Bool) {
 /// Prints usage for `pearl ask`, including the `--session` flag used to test follow-ups.
 func printAskUsage() {
     print("""
-    Usage: pearl ask <command> [--session <id>]
+    Usage: pearl ask <command> [--session <id>] [--json]
       Sends a natural-language command or question to Pearl.
 
     Options:
+      --json           Print one JSON object instead of text, and never prompt. Exit codes:
+                       0 done, 1 failed or refused, 3 needs approval (nothing was run).
       --session <id>   Keep follow-ups in one conversation. Use the same id for each turn, e.g.
                        pearl ask --session demo "set a timer for 1 minute"
                        pearl ask --session demo "how much time is left on my timer"
@@ -734,11 +739,37 @@ func printAskUsage() {
     """)
 }
 
-func executeUtteranceCommand(utterance: String, sessionID: String = "default") -> Int32 {
+/// Exit codes of `pearl ask` (and the bare `pearl "<command>"` shorthand), for scripts.
+enum AskExitCode {
+    static let success: Int32 = 0
+    /// The request failed, was refused by policy, or the query was empty.
+    static let failed: Int32 = 1
+    /// The action needs a person's approval (in the HUD, or at an interactive terminal) and did not run.
+    static let needsConfirmation: Int32 = 3
+}
+
+/// One `pearl ask --json` result. Printed as a single JSON object on stdout.
+struct CLIAskResult: Encodable {
+    let ok: Bool
+    let message: String
+    let needsConfirmation: Bool
+    /// "app" when the running Pearl app answered, "local" when the CLI ran the pipeline itself.
+    let handledBy: String
+    let exitCode: Int32
+    let data: [String: String]?
+    let latencyMs: Double?
+}
+
+func executeUtteranceCommand(utterance: String, sessionID: String = "default", json: Bool = false) -> Int32 {
     let trimmed = utterance.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !trimmed.isEmpty else {
-        print("Usage: pearl ask <command>")
-        return 1
+        if json {
+            printPrettyJSON(CLIAskResult(ok: false, message: "Usage: pearl ask <command>", needsConfirmation: false,
+                                         handledBy: "local", exitCode: AskExitCode.failed, data: nil, latencyMs: nil))
+        } else {
+            print("Usage: pearl ask <command>")
+        }
+        return AskExitCode.failed
     }
     
     // The socket payload never carries approval state. The daemon always re-evaluates policy and
@@ -754,16 +785,24 @@ func executeUtteranceCommand(utterance: String, sessionID: String = "default") -
     )
     
     if let resp = initialResult.response {
-        if requiresInteractiveConfirmation(for: resp) {
+        let needsConfirmation = requiresInteractiveConfirmation(for: resp)
+        let code = needsConfirmation ? AskExitCode.needsConfirmation : (resp.success ? AskExitCode.success : AskExitCode.failed)
+        if json {
+            printPrettyJSON(CLIAskResult(ok: resp.success && !needsConfirmation, message: resp.message,
+                                         needsConfirmation: needsConfirmation, handledBy: "app", exitCode: code,
+                                         data: resp.data, latencyMs: resp.latencyMs ?? initialResult.roundTripMs))
+            return code
+        }
+        if needsConfirmation {
             if !resp.message.isEmpty {
                 print(resp.message)
             }
             print("Confirm this action in the Pearl HUD.")
-            return 1
+            return code
         }
         
         print(resp.message)
-        return resp.success ? 0 : 1
+        return code
     }
     
     // Daemon offline: execute locally through unified AssistantPipeline + live registered tools.
@@ -779,7 +818,18 @@ func executeUtteranceCommand(utterance: String, sessionID: String = "default") -
                 userConfirmed: false
             )
         )
-        if firstResponse.requiresConfirmation {
+        if json {
+            // Scripts never get an interactive prompt: an action that needs approval is reported, not run.
+            let needsConfirmation = firstResponse.requiresConfirmation
+            let code = needsConfirmation
+                ? AskExitCode.needsConfirmation
+                : (firstResponse.success ? AskExitCode.success : AskExitCode.failed)
+            printPrettyJSON(CLIAskResult(ok: firstResponse.success && !needsConfirmation,
+                                         message: firstResponse.responseText,
+                                         needsConfirmation: needsConfirmation, handledBy: "local", exitCode: code,
+                                         data: nil, latencyMs: nil))
+            exitCodeBox.set(code)
+        } else if firstResponse.requiresConfirmation {
             if !firstResponse.responseText.isEmpty {
                 print(firstResponse.responseText)
             }
@@ -795,18 +845,18 @@ func executeUtteranceCommand(utterance: String, sessionID: String = "default") -
                         )
                     )
                     print(confirmedResponse.responseText)
-                    exitCodeBox.set(confirmedResponse.success ? 0 : 1)
+                    exitCodeBox.set(confirmedResponse.success ? AskExitCode.success : AskExitCode.failed)
                 } else {
                     print("Action cancelled.")
-                    exitCodeBox.set(1)
+                    exitCodeBox.set(AskExitCode.failed)
                 }
             } else {
                 print("Approval needs an interactive terminal; nothing was executed.")
-                exitCodeBox.set(1)
+                exitCodeBox.set(AskExitCode.needsConfirmation)
             }
         } else {
             print(firstResponse.responseText)
-            exitCodeBox.set(firstResponse.success ? 0 : 1)
+            exitCodeBox.set(firstResponse.success ? AskExitCode.success : AskExitCode.failed)
         }
         sema.signal()
     }
@@ -1510,10 +1560,11 @@ case "ask":
         exit(1)
     }
     warnIfAskConfirmIgnored(hasConfirmFlag)
-    let askQuery = args.dropFirst().joined(separator: " ")
-    exit(executeUtteranceCommand(utterance: askQuery, sessionID: cliSessionID))
+    let askWords = args.dropFirst()
+    let askQuery = askWords.filter { $0 != "--json" }.joined(separator: " ")
+    exit(executeUtteranceCommand(utterance: askQuery, sessionID: cliSessionID, json: askWords.contains("--json")))
 default:
     warnIfAskConfirmIgnored(hasConfirmFlag)
-    let fullQuery = args.joined(separator: " ")
-    exit(executeUtteranceCommand(utterance: fullQuery, sessionID: cliSessionID))
+    let fullQuery = args.filter { $0 != "--json" }.joined(separator: " ")
+    exit(executeUtteranceCommand(utterance: fullQuery, sessionID: cliSessionID, json: args.contains("--json")))
 }
