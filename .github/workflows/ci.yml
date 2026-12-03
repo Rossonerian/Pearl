@@ -20,10 +20,7 @@ jobs:
 
       - name: Select Xcode Toolchain
         run: |
-          # Pearl uses macOS 27 SDK APIs (e.g. LanguageModelSession.usage), so prefer an Xcode 27 install when the image has one.
-          ls -d /Applications/Xcode*.app
-          XCODE_APP=$(ls -d /Applications/Xcode_27*.app 2>/dev/null | sort -V | tail -1)
-          sudo xcode-select -s "${XCODE_APP:-/Applications/Xcode.app}/Contents/Developer"
+          sudo xcode-select -s /Applications/Xcode.app/Contents/Developer
           swift --version
           xcodebuild -version
 
