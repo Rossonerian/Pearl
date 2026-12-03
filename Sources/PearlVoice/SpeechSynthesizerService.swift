@@ -1,5 +1,6 @@
 import AVFoundation
 import Foundation
+import PearlCore
 
 /// A voice that can be offered in a Settings picker.
 public struct VoiceInfo: Sendable, Equatable, Identifiable {
@@ -29,6 +30,8 @@ public final class SpeechSynthesizerService: NSObject, AVSpeechSynthesizerDelega
     private let speechQueue = DispatchQueue(label: "com.pearl.voice.tts", qos: .userInteractive)
     private let stateLock = NSLock()
     private let chunker = SentenceChunker()
+    /// Confined to speechQueue. Drops fenced code from streamed replies before they are split into sentences.
+    private var fenceFilter = StreamingCodeFenceFilter()
     private let neural = NeuralTTSEngine.shared
 
     // Guarded by stateLock
@@ -89,7 +92,7 @@ public final class SpeechSynthesizerService: NSObject, AVSpeechSynthesizerDelega
 
     /// Speaks a complete answer. `voiceLocale` (e.g. "en-GB") optionally overrides the language used for system voice selection.
     public func speak(text: String, voiceLocale: String? = nil) {
-        let clean = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let clean = SpeakableText.make(from: text)
         guard !clean.isEmpty else { return }
         speechQueue.async { [weak self] in
             self?.speakOnQueue(clean, language: voiceLocale)
@@ -104,7 +107,7 @@ public final class SpeechSynthesizerService: NSObject, AVSpeechSynthesizerDelega
             self.stateLock.lock()
             self.streamingOpen = true
             self.stateLock.unlock()
-            for sentence in self.chunker.append(token: text) {
+            for sentence in self.chunker.append(token: self.fenceFilter.filter(text)) {
                 self.speakOnQueue(sentence, language: nil)
             }
         }
@@ -114,6 +117,12 @@ public final class SpeechSynthesizerService: NSObject, AVSpeechSynthesizerDelega
     public func finishStreaming() {
         speechQueue.async { [weak self] in
             guard let self = self else { return }
+            let tail = self.fenceFilter.finish()
+            if !tail.isEmpty {
+                for sentence in self.chunker.append(token: tail) {
+                    self.speakOnQueue(sentence, language: nil)
+                }
+            }
             for sentence in self.chunker.finish() {
                 self.speakOnQueue(sentence, language: nil)
             }
@@ -128,6 +137,7 @@ public final class SpeechSynthesizerService: NSObject, AVSpeechSynthesizerDelega
         speechQueue.async { [weak self] in
             guard let self = self else { return }
             self.chunker.reset()
+            self.fenceFilter.reset()
             self.stateLock.lock()
             self.streamingOpen = false
             self.pending.removeAll()
@@ -283,6 +293,9 @@ public final class SpeechSynthesizerService: NSObject, AVSpeechSynthesizerDelega
 
     /// Must run on `speechQueue`. Routes one sentence to the engine chosen for this run of speech.
     private func speakOnQueue(_ text: String, language: String?) {
+        // Streamed sentences arrive with markdown, links and paths; full replies are already clean (this is idempotent).
+        let text = SpeakableText.make(from: text)
+        guard !text.isEmpty else { return }
         if currentTurnEngine() == .neural {
             enqueueNeuralOnQueue(text, voiceID: preferredNeuralVoiceIdentifier)
         } else {
